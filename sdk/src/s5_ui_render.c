@@ -615,7 +615,9 @@ static void ui_render_panel(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t 
         }
 
         const char *tname = s5_ui_get_page_title(s_render_rail.l1_ids[idx]);
-        ui_draw_text_fit(surf_h, tcol, 0u, 16, ty + 9, l1_w - 26, 0, tname);
+        /* 一级菜单条宽仅 164px：汉字在 52px 字号下要占满整条（4 字=208px）会被截断，
+         * 故降到 32px（S5_UI_STYLE_BIG），4 个汉字 128px 可完整显示，并在 70px 行高内垂直居中。 */
+        ui_draw_text_fit(surf_h, tcol, 2u, 14, ty + 19, l1_w - 24, 0, tname);
     }
 
     /* 4. Optional Left Secondary Vertical Rail (L2 二级菜单纵向条, x=165..327)
@@ -651,7 +653,8 @@ static void ui_render_panel(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t 
             }
 
             const char *tname = s5_ui_get_page_title(s_render_rail.l2_ids[idx]);
-            ui_draw_text_fit(surf_h, tcol, 0u, l2_x + 16, ty + 9, l2_w - 26, 0, tname);
+            /* 二级条与一级条同宽（163px），同样降到 32px 以避免中文标题被截断 */
+            ui_draw_text_fit(surf_h, tcol, 2u, l2_x + 14, ty + 19, l2_w - 24, 0, tname);
         }
     }
 

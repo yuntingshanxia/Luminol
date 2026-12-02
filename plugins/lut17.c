@@ -93,6 +93,7 @@ typedef struct {
     uint8_t drv;         /* 0='A', 1='B' */
     uint8_t grid;        /* 17 or 33 */
     char    title[24];   /* Display title from S5L1 header */
+    uint8_t base;        /* 基准照片格调：0=未设置 1=标准 2=VLOG 3=709L 4=新经典（存 SD BASE.TXT） */
 } S5LutEntry;
 
 typedef struct {
@@ -151,6 +152,9 @@ typedef struct {
     uint32_t y_sample;  /* first 4 bytes of Y plane */
     uint32_t c_sample;  /* first 4 bytes of C plane */
     uint32_t dt_ms;     /* RTOS 1ms wall-clock duration for this encode pass */
+    uint32_t y_smp;     /* 入口处 4 行 Y 采样：row 0 / h*1/3 / h*2/3 / h-1（每字节一个采样点） */
+    uint32_t y_smp0;    /* 等待采集就绪之前的同一组采样（用于判断等待是否生效） */
+    uint16_t wait_ms;   /* 本次为等待帧缓冲写满而让出的毫秒数 */
 } Lut17DiagRec;
 
 enum {
@@ -190,6 +194,8 @@ static lv_style_fn      s_next_style  = 0;
 static S5HookId         s_id_cdu_a    = S5_HOOK_INVALID_ID;
 static S5HookId         s_id_cdu_b    = S5_HOOK_INVALID_ID;
 static S5HookId         s_id_style    = S5_HOOK_INVALID_ID;
+static volatile uint32_t s_gate_n     = 0u;   /* LV 格调门调用次数（诊断回放是否走此路径） */
+static volatile uint32_t s_gate_last  = 0xFFFFFFFFu;
 
 /* Single-buffer DMA + active LUT (146.8 KB holds 17^3 or 33^3 in-place; ~182 KB total in 380 KB arena!) */
 static S5LLoadBuf       s_lut_buf     __attribute__((aligned(32)));
@@ -204,11 +210,16 @@ static uint32_t         s_catalog_cnt = 0u;
 /* User-configurable settings (auto-persisted via DevKit UI KV) */
 static int32_t          s_enabled     = 1;
 static int32_t          s_fn2_en      = 1;   /* Fn2 热键总开关：1=启用，0=关闭（按键交还原厂）*/
+static volatile int32_t s_in_pb       = 0;   /* 1=正在回放：Fn2/悬浮条暂停，取景 LUT 暂时还原 */
 static int32_t          s_mode        = 1;   /* 0=OFF, 1..s_catalog_cnt = active SD LUT */
 static int32_t          s_strength    = 100; /* 0..100% */
 static int32_t          s_dither      = 1;   /* 2x2 Bayer ordered dithering */
+static int32_t          s_est_prebake = 1;   /* 1=预烘行抽样估算帧（防截断），0=兼容旧观感 */
+static int32_t          s_hl_neutral  = 1;   /* 1=高光中性保护（把近白区域的色度拉回中性） */
+static int32_t          s_hl_thr      = 200; /* 高光保护起始亮度（输出 Y） */
+static int32_t          s_sh_neutral  = 1;   /* 1=暗部中性保护（把暗光下的泛红拉回中性） */
+static int32_t          s_sh_thr      = 80;  /* 暗部保护结束亮度（输出 Y 低于此值开始拉回） */
 static int32_t          s_all_styles  = 1;   /* 1=all photo styles, 0=V-Log & Custom 1..10 only */
-static int32_t          s_lv_sync     = 0;   /* Optional Live View ISP 0xBEEF sync (default OFF) */
 static int32_t          s_stamp_fmt   = 0;   /* 0=OFF, 1..6 = Retro Quartz Red Date Stamp format */
 static int32_t          s_stamp_size  = 1;   /* 0=Small, 1=Medium(default), 2=Large */
 static int32_t          s_smp_en      = 1;   /* 3-Core SMP multi-threading (toggleable for A/B) */
@@ -220,16 +231,32 @@ static uint8_t          s_beef_ready  = 0u;
 static uint8_t          s_sd_err      = 0u;  /* 0=ok, 1=open fail, 2=hdr/size bad, 3=crc bad */
 static uint8_t          s_loaded_drv  = 0u;  /* 0='A', 1='B' */
 static uint32_t         s_saved_slot1 = 0u;
+static int32_t          s_lv_applied  = 0;  /* 1=取景 3D-LUT 槽位当前指向我们的表，需要还原 */
 static uint32_t         s_calls_a     = 0u;
 static uint32_t         s_calls_b     = 0u;
 static uint32_t         s_jpg_hits    = 0u;
-static uint32_t         s_last_skip   = 0u; /* 0=none, 1=off, 2=style, 3=fmt/size, 4=addr, 5=dup */
+/* 每种结束路径的累计计数（诊断“灰片/漏渲染”用）：
+ * 0=已套LUT整帧  1=功能关/未加载  2=照片风格不符  3=格式或尺寸被过滤  4=地址非法
+ * 5=同一帧重复趟次(已跳过)  6=整帧补烘剩余行相位  7=抽样估算视图(未烘焙) */
+static uint32_t         s_st_cnt[8]   = {0u,0u,0u,0u,0u,0u,0u,0u};
+static uint32_t         s_last_skip   = 0u; /* 0=none, 1=off, 2=style, 3=fmt/size, 4=addr, 5=dup, 6=partial */
 static uint32_t         s_last_w      = 0u;
 static uint32_t         s_last_h      = 0u;
-static uint32_t         s_prev_y_va   = 0u;
-static uint32_t         s_prev_c_va   = 0u;
-static uint32_t         s_prev_w      = 0u;
-static uint32_t         s_prev_h      = 0u;
+
+/* 同一块 Y/C 缓冲会被码率控制多次编码（整帧、行抽样估算、重试），每次都经过本钩子。
+ * 这里按“通道槽位”记住上一次烘焙的几何、已烘焙行数与行 0 内容指纹，
+ * 用于判定新趟次是重复、回放还是需要补烘剩余行相位。 */
+#define CDU_PREV_SLOTS 2u
+typedef struct {
+    uint32_t y_va, c_va, w, h;
+    uint32_t ys, cs;
+    uint32_t row0_fp;   /* 烘焙后行 0 的 4 点 FNV-1a 指纹 */
+    uint32_t baked_h;   /* 已烘焙的（抽样视图中）行数 */
+    uint32_t cfg_gen;   /* 记录时的配置代数 */
+    uint8_t  is_est;    /* 1=该帧是码率估算帧 */
+} CduPrevState;
+static CduPrevState     s_prev[CDU_PREV_SLOTS];
+static uint32_t         s_cfg_gen = 1u; /* LUT/强度/抖动/日期戳变化时自增，作废旧指纹 */
 static char             s_active_title[24];
 
 /* ---- 实时LUT取景悬浮条状态（Fn2 物理键直挂，纯 SD 插件实现，零 NAND 写入） ---- */
@@ -240,11 +267,30 @@ static S5UiHandle       s_page_l1     = S5_UI_INVALID_HANDLE;
 static int32_t          s_rt_visible  = 0;   /* 1=悬浮条正在显示 */
 static int32_t          s_rt_bypass   = 0;   /* 1=DISP 对比旁路（临时不套 LUT） */
 static int32_t          s_rt_arm      = 0;   /* 1=热键学习模式，等待一次 Fn 按键 */
+static int32_t          s_rt_pick     = 0;   /* 1=正在为该 LUT 选择基准照片格调 */
+static int32_t          s_pick_val    = 1;   /* 1=标准 2=VLOG 3=709L */
+
+/* 悬浮条左右箭头的触控命中区（屏幕坐标，960x640 空间） */
+static int32_t          s_rt_arrow_lx = 0;
+static int32_t          s_rt_arrow_rx = 0;
+static int32_t          s_rt_arrow_y  = 0;
+static int32_t          s_rt_arrow_w  = 0;
+static int32_t          s_rt_arrow_h  = 0;
+
+/* 触摸边沿检测（固件触摸状态结构，只读轮询，不注入不拦截） */
+#define LUT17_TOUCH_STATE   0x0B14CA10u  /* 05_postboot1 触摸状态基址 */
+#define LUT17_TOUCH_OFF_T   0x30u        /* 事件时间戳 */
+#define LUT17_TOUCH_OFF_X   0x60u        /* x（960 空间） */
+#define LUT17_TOUCH_OFF_Y   0x64u        /* y（640 空间） */
+static uint32_t         s_tch_t;
+static int32_t          s_tch_x = -1;
+static int32_t          s_tch_y = -1;
+static int32_t          s_tch_side;      /* 0=区外 1=左箭头 2=右箭头 */
+static uint32_t         s_tch_fire_t;
 static uint32_t         s_arm_prev[RT_PKT_WORDS]; /* 学习模式上一帧原始按键包 */
 static int32_t          s_hk_word     = -1;  /* 已学习热键所在 32 位字（-1=未绑定） */
 static uint32_t         s_hk_mask     = 0u;  /* 已学习热键位掩码 */
 static uint32_t         s_hk_prev     = 0u;  /* 上一次该字的值（上升沿检测） */
-static uint32_t         s_dial_prev   = 0u;  /* 后拨盘方向位上升沿检测 */
 static uint32_t         s_dial5_prev  = 0u;  /* pkt[5] 拨盘低 4 位上一状态（逐格脉冲检测） */
 static uint32_t         s_rear_dir    = 0u;  /* 后拨盘方向：0=无 1=左(bit26) 2=右(bit27) */
 static uint32_t         s_rear_cnt    = 0u;  /* 后拨盘自动重复节流计数 */
@@ -312,7 +358,9 @@ static S5ProfSession    s_prof;
 static S5LutJob         s_job         __attribute__((aligned(32)));
 static uint8_t          s_smp_state   = 0u; /* 0=uninit, 1=ready(3-core), 2=disabled/unavailable */
 static uint8_t          s_smp_workers = 0u; /* count of active worker threads (0..2) */
-static volatile int32_t s_enc_busy    = 0;  /* 编码重入/并发保护：高连拍时防止多线程同时改写共享 SMP 作业状态 */
+/* 编码趟次排队自旋锁：并发编码必须是“排队串行”，绝不能直通跳过（跳过会漏烘一整个趟次） */
+static volatile uint32_t s_cdu_lock_next = 0u;
+static volatile uint32_t s_cdu_lock_now  = 0u;
 static int32_t          s_w_tid[2]    = { 0, 0 };
 static uint32_t         s_w_aff[2]    = { 0u, 0u };
 static uint32_t         s_w_pri       = 0u;
@@ -483,21 +531,16 @@ static const uint16_t BEEF9_SLOT_OFF[729] = {
     112, 221, 113, 222, 114, 223, 115, 224, 124
 };
 
-/* Pack active 9^3 0xBEEF ISP Live View table from s_lut_buf.beef9 (100% strength)
- * or dynamically re-baked from s_lut_buf.ycbcr (17^3 or 33^3 at <100% strength). */
+/* 取景（ISP 9³ 0xBEEF）专用强度：9³ 每轴只有 8 段折线、节点输出仅 6-bit，
+ * 100% 强曲线在渐变区会出现“梯田”状彩色断层；降到 85% 并向节点原始 RGB 回掺，
+ * 可显著减轻断层。照片走 33³，仍按用户设置的强度处理，不受此值影响。 */
+#define LUT17_LV_PCT 85
+
+/* Pack active 9^3 0xBEEF ISP Live View table from s_lut_buf.ycbcr
+ * (17^3 or 33^3, at s_strength), then blend to LUT17_LV_PCT and dither. */
 static void rebuild_beef9_active(void) {
     if (!s_lut_ready) {
         s_beef_ready = 0u;
-        return;
-    }
-
-    /* Fast path: SD .S5L with pre-baked float64 0xBEEF at 100% strength */
-    if (s_mode >= 1 && s_strength == 100 &&
-        (s_lut_buf.hdr.flags & S5L_FLAG_BEEF9) != 0u &&
-        s_lut_buf.beef9[0] == 0xBEEFu && s_lut_buf.beef9[1] == 1u) {
-        for (uint32_t i = 0u; i < S5L_BEEF9_WORDS; ++i)
-            s_beef_act[i] = s_lut_buf.beef9[i];
-        s_beef_ready = 1u;
         return;
     }
 
@@ -555,16 +598,78 @@ static void rebuild_beef9_active(void) {
                 uint32_t go = (uint32_t)clamp_u8(yo - ((88 * cbo + 183 * cro + 128) >> 8));
                 uint32_t bo = (uint32_t)clamp_u8(yo + ((454 * cbo + 128) >> 8));
 
-                uint32_t r6 = (ro * 63u + 127u) / 255u;
-                uint32_t g6 = (go * 63u + 127u) / 255u;
-                uint32_t b6 = (bo * 63u + 127u) / 255u;
+                /* ① 取景专用 85% 强度：向节点原始 RGB（即 LUT 输入）回掺 15%，
+                 *    直接把 9³ 折线段间斜率突变削弱 15%，照片路径不受影响。 */
+                ro = (ro * LUT17_LV_PCT + (uint32_t)r * (100u - LUT17_LV_PCT) + 50u) / 100u;
+                go = (go * LUT17_LV_PCT + (uint32_t)g * (100u - LUT17_LV_PCT) + 50u) / 100u;
+                bo = (bo * LUT17_LV_PCT + (uint32_t)b * (100u - LUT17_LV_PCT) + 50u) / 100u;
+
+                int32_t r6 = (int32_t)((ro * 63u + 127u) / 255u);
+                int32_t g6 = (int32_t)((go * 63u + 127u) / 255u);
+                int32_t b6 = (int32_t)((bo * 63u + 127u) / 255u);
+
+                /* ② 3D 有序抖动 ±1 个 6-bit LSB（≈4 个 8-bit 级）：
+                 *    按节点在 (b,g,r) 三维上的棋盘相位交替加减，ISP 插值时
+                 *    会把台阶打散成细小颗粒，平坦区不产生噪点。 */
+                {
+                    uint32_t ph = (ri + gi * 2u + bi) % 3u;
+                    if (ph != 0u) {
+                        int32_t off = (ph == 1u) ? 1 : -1;
+                        r6 += off; g6 += off; b6 += off;
+                        if (r6 < 0) r6 = 0; else if (r6 > 63) r6 = 63;
+                        if (g6 < 0) g6 = 0; else if (g6 > 63) g6 = 63;
+                        if (b6 < 0) b6 = 0; else if (b6 > 63) b6 = 63;
+                    }
+                }
+
                 uint32_t slot = BEEF9_SLOT_OFF[bi * 81u + gi * 9u + ri];
-                s_beef_act[2u + slot * 2u]      = (uint16_t)((r6 & 0x3Fu) | ((b6 & 0x3Fu) << 6) | ((g6 & 0x0Fu) << 12));
-                s_beef_act[2u + slot * 2u + 1u] = (uint16_t)((g6 >> 4) & 0x03u);
+                s_beef_act[2u + slot * 2u]      = (uint16_t)(((uint32_t)r6 & 0x3Fu) | (((uint32_t)b6 & 0x3Fu) << 6) | (((uint32_t)g6 & 0x0Fu) << 12));
+                s_beef_act[2u + slot * 2u + 1u] = (uint16_t)(((uint32_t)g6 >> 4) & 0x03u);
             }
         }
     }
     s_beef_ready = 1u;
+}
+
+/* 中性保护：输出越靠近两端（暗部 lo 以下 / 高光 hi 以上），把 Cb/Cr 按比例拉回 128。
+ * 暖调 LUT 会把“暖光下的暗白/近白区域”继续推暖，照片上表现为暗部或高光泛淡红。 */
+static inline uint32_t isqrt_u32(uint32_t v) {
+    uint32_t r = 0u, bit = 1u << 30;
+    while (bit > v) bit >>= 2;
+    while (bit != 0u) {
+        if (v >= r + bit) {
+            v -= r + bit;
+            r = (r >> 1) + bit;
+        } else {
+            r >>= 1;
+        }
+        bit >>= 2;
+    }
+    return r;
+}
+
+static inline void chroma_neutralize(uint32_t oy, uint32_t lo, uint32_t hi,
+                                     uint32_t in_cb, uint32_t in_cr,
+                                     uint32_t *pcb, uint32_t *pcr) {
+    uint32_t t = 0u;
+    if (lo > 0u && oy < lo) {
+        /* 关键：判断依据用“LUT 输入色度”（拍摄时的真实色度），而不是输出色度。
+         * 白/灰墙在输入侧本就接近中性，但 LUT 把亮度压暗后相对饱和度暴涨 → 出现红块；
+         * 这里只对“输入接近中性”的暗部去红，彩色物体（红衣服/花/木色）输入色度大，原样保留。 */
+        uint32_t icb = (in_cb > 128u) ? (in_cb - 128u) : (128u - in_cb);
+        uint32_t icr = (in_cr > 128u) ? (in_cr - 128u) : (128u - in_cr);
+        if (icb > 32u || icr > 32u)
+            return;
+        uint32_t x = ((lo - oy) * 256u) / lo;
+        t = 16u * isqrt_u32(x);
+    }
+    else if (hi < 255u && oy > hi)
+        t = ((oy - hi) * 256u) / (255u - hi);
+    if (t == 0u)
+        return;
+    if (t > 256u) t = 256u;
+    *pcb = (*pcb * (256u - t) + 128u * t + 128u) >> 8;
+    *pcr = (*pcr * (256u - t) + 128u * t + 128u) >> 8;
 }
 
 /* Blend s_lut_buf.ycbcr IN-PLACE with exact identity according to s_strength (0..100%).
@@ -582,10 +687,27 @@ static void rebuild_active_lut(void) {
     const uint32_t grid = (s_lut_grid == 33u) ? 33u : 17u;
     const uint32_t sh   = (grid == 33u) ? 3u : 4u;
 
+    uint32_t hi_thr = (s_hl_neutral != 0) ? (uint32_t)s_hl_thr : 255u;
+    uint32_t lo_thr = (s_sh_neutral != 0) ? (uint32_t)s_sh_thr : 0u;
+    if (hi_thr < 128u) hi_thr = 128u;
+    if (hi_thr > 250u) hi_thr = 250u;
+    if (lo_thr > 220u) lo_thr = 220u;
+
     if (pct == 100) {
-        if (grid == 17u) {
-            for (uint32_t i = 0u; i < S5L_YCBCR17_NODES; ++i)
-                s_lut17_y[i] = (uint8_t)(s_lut_buf.ycbcr[i] & 0xFFu);
+        uint32_t total = (grid == 17u) ? S5L_YCBCR17_NODES : S5L_YCBCR33_NODES;
+        for (uint32_t i = 0u; i < total; ++i) {
+            uint32_t raw = s_lut_buf.ycbcr[i];
+            uint32_t oy  = raw & 0xFFu;
+            uint32_t ocb = (raw >> 8) & 0xFFu;
+            uint32_t ocr = (raw >> 16) & 0xFFu;
+            uint32_t cb_i = (i / grid) % grid;
+            uint32_t cr_i = i / (grid * grid);
+            uint32_t id_cb = (cb_i == grid - 1u) ? 255u : (cb_i << sh);
+            uint32_t id_cr = (cr_i == grid - 1u) ? 255u : (cr_i << sh);
+            chroma_neutralize(oy, lo_thr, hi_thr, id_cb, id_cr, &ocb, &ocr);
+            if (grid == 17u)
+                s_lut17_y[i] = (uint8_t)oy;
+            s_lut_buf.ycbcr[i] = (oy & 0xFFu) | ((ocb & 0xFFu) << 8) | ((ocr & 0xFFu) << 16);
         }
         rebuild_beef9_active();
         return;
@@ -609,6 +731,7 @@ static void rebuild_active_lut(void) {
                 uint32_t oy   = (ry * alpha + id_y * inv + 128u) >> 8;
                 uint32_t ocb  = (rcb * alpha + id_cb * inv + 128u) >> 8;
                 uint32_t ocr  = (rcr * alpha + id_cr * inv + 128u) >> 8;
+                chroma_neutralize(oy, lo_thr, hi_thr, id_cb, id_cr, &ocb, &ocr);
                 if (grid == 17u)
                     s_lut17_y[idx] = (uint8_t)oy;
                 s_lut_buf.ycbcr[idx++] = (oy & 0xFFu) | ((ocb & 0xFFu) << 8) | ((ocr & 0xFFu) << 16);
@@ -619,8 +742,33 @@ static void rebuild_active_lut(void) {
 }
 
 /* ============================================================================
- * Optional Live View ISP 3D-LUT Hardware Sync (Only when user enables s_lv_sync)
+ * Live View ISP 3D-LUT Hardware Sync（取景持续套 LUT，与照片一致）
  * ============================================================================ */
+
+static int base_matches(uint8_t b); /* 前置声明（定义见下方 LUT 目录区） */
+
+/* 还原原厂取景 LUT 槽位：只要本插件替换过就必须写回（原值可能为 0）。 */
+static void restore_lv_slot(void) {
+    if (!s_lv_applied)
+        return;
+    volatile uint32_t *slot_ptrs = (volatile uint32_t *)(uintptr_t)ADDR_LUT_SLOT_PTRS;
+    uint32_t beef_addr = (uint32_t)(uintptr_t)&s_beef_act[0];
+    if (slot_ptrs[1] == beef_addr)
+        slot_ptrs[1] = s_saved_slot1;
+    *(volatile uint8_t *)(uintptr_t)ADDR_LUT_SLOT_U8  = 0u;
+    *(volatile uint32_t *)(uintptr_t)ADDR_LUT_SLOT_U32 = 0u;
+    *(volatile uint8_t *)(uintptr_t)ADDR_LCD_VA_EN_U8 = 0u;
+    *(volatile uint8_t *)(uintptr_t)ADDR_HDMI_VA_EN_U8 = 0u;
+    *(volatile uint32_t *)(uintptr_t)ADDR_LCD_VA_TYPE = 0u;
+    *(volatile uint32_t *)(uintptr_t)ADDR_HDMI_VA_TYPE = 0u;
+    volatile uint8_t *dirty = (volatile uint8_t *)(uintptr_t)ADDR_LUT_FORCE_DIRTY;
+    dirty[0] = 1u;
+    dirty[1] = 1u;
+    *(volatile uint8_t *)(uintptr_t)ADDR_LCD_LUT_DIRTY = 1u;
+    *(volatile uint8_t *)(uintptr_t)ADDR_HDMI_LUT_DIRTY = 1u;
+    ((lv_lut_apply_fn)(uintptr_t)FN_LV_LUT_APPLY)(0u, 0u, 0u);
+    s_lv_applied = 0;
+}
 
 static void sync_liveview_isp(void) {
     volatile uint32_t *slot_ptrs = (volatile uint32_t *)(uintptr_t)ADDR_LUT_SLOT_PTRS;
@@ -630,18 +778,19 @@ static void sync_liveview_isp(void) {
     uint8_t ps = *(const volatile uint8_t *)(uintptr_t)ADDR_PHOTO_STYLE;
     int style_ok = s_all_styles || (ps == 0x0Au) || (ps == 0x0Bu);
 
-    /* 悬浮条激活期间强制实时同步 ISP 3D-LUT；DISP 对比旁路或关闭时恢复原槽位 */
-    if (!style_ok || !(s_lv_sync || (s_rt_visible && !s_rt_bypass)) ||
+    /* 已登记基准格调的 LUT：当前照片格调不一致时临时禁止（还原原厂取景表），
+     * 格调重新一致后自动恢复。 */
+    if (s_mode >= 1 && (uint32_t)s_mode <= s_catalog_cnt) {
+        uint8_t b = s_catalog[s_mode - 1].base;
+        if (b != 0u && !base_matches(b))
+            style_ok = 0;
+    }
+
+    /* 取景持续套 LUT（与照片一致）：只要 LUT 启用且格调匹配就同步 ISP 3D-LUT；
+     * DISP 对比旁路（s_rt_bypass）可临时关掉做 A/B 对比。 */
+    if (!style_ok || s_rt_bypass ||
         !s_enabled || s_mode == MODE_OFF || !s_beef_ready) {
-        /* Restore original Slot 1 pointer if we previously swapped it */
-        if (slot_ptrs[1] == beef_addr && s_saved_slot1 != 0u) {
-            slot_ptrs[1] = s_saved_slot1;
-            *(volatile uint8_t *)(uintptr_t)ADDR_LCD_VA_EN_U8 = 0u;
-            *(volatile uint8_t *)(uintptr_t)ADDR_HDMI_VA_EN_U8 = 0u;
-            *(volatile uint32_t *)(uintptr_t)ADDR_LCD_VA_TYPE = 0u;
-            *(volatile uint32_t *)(uintptr_t)ADDR_HDMI_VA_TYPE = 0u;
-            ((lv_lut_apply_fn)(uintptr_t)FN_LV_LUT_APPLY)(0u, 0u, 0u);
-        }
+        restore_lv_slot();
         return;
     }
 
@@ -649,9 +798,10 @@ static void sync_liveview_isp(void) {
         return;
 
     s_api->dcache_clean(beef_addr, S5L_BEEF9_WORDS * 2u);
-    if (slot_ptrs[1] != beef_addr && slot_ptrs[1] != 0u)
-        s_saved_slot1 = slot_ptrs[1];
+    if (slot_ptrs[1] != beef_addr)
+        s_saved_slot1 = slot_ptrs[1]; /* 原值可能是 0（相机尚未初始化），关闭时同样写回 0 */
     slot_ptrs[1] = beef_addr;
+    s_lv_applied = 1;
 
     *(volatile uint8_t *)(uintptr_t)ADDR_LUT_SLOT_U8 = 1u;
     *(volatile uint32_t *)(uintptr_t)ADDR_LUT_SLOT_U32 = 1u;
@@ -768,6 +918,7 @@ static int try_add_catalog_entry(const char *raw_name, int prefer_drv) {
             e->grid = (s_scan_hdr.flags & S5L_FLAG_YCBCR33) ? 33u : 17u;
             s_scan_hdr.title[23] = '\0';
             str_copy(e->title, s_scan_hdr.title[0] ? s_scan_hdr.title : norm, sizeof(e->title));
+            e->base = 0u;
             return 1;
         }
     }
@@ -803,6 +954,132 @@ static void scan_manifest_file(const char *path, int prefer_drv) {
     }
 }
 
+/* ---- LUT 基准照片格调查找表（SD: A:\LUT\BASE.TXT / B:\LUT\BASE.TXT） ----
+ * 每行 "<盘符>:<8.3文件名>=<1|2|3>"：1=标准  2=VLOG  3=709L。
+ * 首次使用某个 LUT 时若表中没有记录，悬浮条会要求用户选择并写回该表。 */
+#define BASE_TBL_CAP 3072u
+static char s_base_txt[BASE_TBL_CAP] __attribute__((aligned(4)));
+
+static const char *base_name(uint8_t v) {
+    switch (v) {
+    case 1u: return "标准";
+    case 2u: return "VLOG";
+    case 3u: return "新经典";
+    case 4u: return "新经典"; /* 兼容旧版 BASE.TXT 里用 4 表示新经典的记录 */
+    default: return "";
+    }
+}
+
+/* 相机 photo_style 码 → 中文格调名（实机校准值） */
+static const char *style_name(uint8_t ps) {
+    switch (ps) {
+    case 0x00u: return "标准";
+    case 0x01u: return "生动";
+    case 0x02u: return "自然";
+    case 0x03u: return "单色";
+    case 0x04u: return "L.单色";
+    case 0x05u: return "风景";
+    case 0x06u: return "肖像";
+    case 0x0Au: return "VLOG";
+    case 0x0Du: return "L.单色D";
+    case 0x0Eu: return "平直";
+    case 0x0Fu: return "电影DR2";
+    case 0x10u: return "电影视频";
+    case 0x1Cu: return "新经典";
+    case 0x1Du: return "L.单色S";
+    default: return "";
+    }
+}
+
+/* 基准格调 → 相机 photo_style 码。0x09=标准 0x0A=VLog 0x0B=HLG（实机日志确认），
+ * 「新经典」的码值待实机校准（0x0C 为暂定值）。 */
+static uint8_t base_style_code(uint8_t b) {
+    switch (b) {
+    case 1u: return 0x00u; /* 标准（709 与标准同码值） */
+    case 2u: return 0x0Au; /* VLOG */
+    case 3u: return 0x1Cu; /* 新经典 */
+    case 4u: return 0x1Cu; /* 兼容旧记录 */
+    default: return 0xFFu; /* 0xFF=未知（不能用 0，标准格调的码值就是 0） */
+    }
+}
+
+/* 当前相机格调是否与 LUT 的基准格调一致（未登记或码值未知时按一致处理） */
+static int base_matches(uint8_t b) {
+    uint8_t want = base_style_code(b);
+    if (b == 0u || want == 0xFFu) return 1;
+    return *(const volatile uint8_t *)(uintptr_t)ADDR_PHOTO_STYLE == want;
+}
+
+/* 按盘符+文件名查找已扫描到的目录项，返回下标（-1=不存在） */
+static int base_find_entry(const char *fname, uint8_t drv) {
+    for (uint32_t i = 0u; i < s_catalog_cnt; ++i)
+        if (s_catalog[i].drv == drv && str_eq_ascii(s_catalog[i].fname, fname))
+            return (int)i;
+    return -1;
+}
+
+/* 读取 SD 上的基准格调表（A 盘优先，失败再试 B 盘） */
+static void base_load_table(void) {
+    uint32_t got = 0u;
+    if (!s_api) return;
+    if (s_api->file_read_all("A:\\LUT\\BASE.TXT", s_base_txt, BASE_TBL_CAP - 1u, &got) != 0 || got == 0u) {
+        if (s_api->file_read_all("B:\\LUT\\BASE.TXT", s_base_txt, BASE_TBL_CAP - 1u, &got) != 0 || got == 0u)
+            return;
+    }
+    s_base_txt[got] = '\0';
+    uint32_t i = 0u;
+    while (i < got) {
+        while (i < got && (s_base_txt[i] == ' ' || s_base_txt[i] == '\t' ||
+                           s_base_txt[i] == '\r' || s_base_txt[i] == '\n')) ++i;
+        if (i >= got) break;
+        if (s_base_txt[i] == '#') {
+            while (i < got && s_base_txt[i] != '\n') ++i;
+            continue;
+        }
+        uint8_t drv = (s_base_txt[i] == 'B' || s_base_txt[i] == 'b') ? 1u : 0u;
+        if ((s_base_txt[i] == 'A' || s_base_txt[i] == 'a' ||
+             s_base_txt[i] == 'B' || s_base_txt[i] == 'b') && i + 1u < got && s_base_txt[i + 1u] == ':')
+            i += 2u;
+        char name[13];
+        uint32_t n = 0u;
+        while (i < got && s_base_txt[i] != '=' && s_base_txt[i] != '\r' &&
+               s_base_txt[i] != '\n' && n + 1u < sizeof(name))
+            name[n++] = s_base_txt[i++];
+        name[n] = '\0';
+        uint8_t val = 0u;
+        if (i < got && s_base_txt[i] == '=') {
+            ++i;
+            if (i < got && s_base_txt[i] >= '1' && s_base_txt[i] <= '4') {
+                val = (uint8_t)(s_base_txt[i] - '0');
+                if (val == 4u) val = 3u; /* 旧版 4=新经典 → 新版 3 */
+            }
+        }
+        while (i < got && s_base_txt[i] != '\n') ++i;
+        int idx = base_find_entry(name, drv);
+        if (idx >= 0)
+            s_catalog[idx].base = val;
+    }
+}
+
+/* 把当前目录中已设置基准格调的 LUT 全部写回 SD（A 盘，失败写 B 盘） */
+static void base_save_table(void) {
+    if (!s_api) return;
+    uint32_t pos = 0u;
+    s_base_txt[0] = '\0';
+    for (uint32_t i = 0u; i < s_catalog_cnt && pos + 32u < BASE_TBL_CAP; ++i) {
+        const S5LutEntry *e = &s_catalog[i];
+        if (e->base == 0u || e->base > 4u) continue;
+        str_append(s_base_txt, &pos, BASE_TBL_CAP, (e->drv == 0u) ? "A:" : "B:");
+        str_append(s_base_txt, &pos, BASE_TBL_CAP, e->fname);
+        str_append(s_base_txt, &pos, BASE_TBL_CAP, "=");
+        char v[2]; v[0] = (char)('0' + e->base); v[1] = '\0';
+        str_append(s_base_txt, &pos, BASE_TBL_CAP, v);
+        str_append(s_base_txt, &pos, BASE_TBL_CAP, "\r\n");
+    }
+    if (s_api->file_write_all("A:\\LUT\\BASE.TXT", s_base_txt, pos) != 0)
+        (void)s_api->file_write_all("B:\\LUT\\BASE.TXT", s_base_txt, pos);
+}
+
 static void scan_sd_luts(void) {
     s_catalog_cnt = 0u;
     if (!s_api) return;
@@ -831,6 +1108,9 @@ static void scan_sd_luts(void) {
                 break;
         }
     }
+
+    /* 3. 读取基准格调查找表（BASE.TXT），把每个 LUT 的基准格调回填到目录项 */
+    base_load_table();
 }
 
 static int load_catalog_s5l(uint32_t idx_0based) {
@@ -878,6 +1158,7 @@ static int load_catalog_s5l(uint32_t idx_0based) {
 }
 
 static void apply_current_mode(void) {
+    s_cfg_gen++; /* LUT 表变了：作废所有旧的趟次指纹 */
     s_sd_err = 0u;
     s_beef_ready = 0u;
 
@@ -1601,9 +1882,11 @@ static void smp_ensure_init(uint32_t cur_core) {
     s_smp_state = (active > 0u) ? 1u : 2u;
 }
 
-/* 连拍卡死隔离开关：0 = 强制单核烘焙（确定路径，无 worker/跨核等待）；
- * 置 1 可恢复多核 SMP。待根因确认后再决定是否彻底移除 SMP。 */
-#define LUT17_SMP_ENABLE 0
+/* 3 核并行烘焙开关：1 = 允许 SMP（照片主图 10.2 MP 由 3 核分担，约 3 倍提速）。
+ * 历史上曾因连拍卡死被临时关闭，现已修掉“隔行预扫帧重复套用 LUT”和
+ * “同址判重误跳过整张照片”两个缺陷；仍保留 3 秒兜底收尾，万一 worker 异常
+ * 也会强制退出，不会永久卡死。菜单“3核并行”可随时关回单核验证。 */
+#define LUT17_SMP_ENABLE 1
 
 static void apply_lut17_nv16(uint32_t y_va, uint32_t c_va, uint32_t w, uint32_t h,
                              uint32_t ys, uint32_t cs, int y_cached, int c_cached, int use_dith,
@@ -2288,6 +2571,67 @@ static void apply_quartz_date_stamp(uint32_t y_va, uint32_t c_va,
     }
 }
 
+/* 判断 (coarse_ys, coarse_cs, coarse_h) 是否为同一缓冲的行抽样视图（步长 k=2..8）。
+ * 相机实测：est_h = (fine_h / k) 再按 8 行 MCU 向上/向下取整，
+ * 故允许 fine_h/k 附近 ±16 行误差。返回 k，非抽样视图返回 0。 */
+static uint32_t decimation_step(uint32_t coarse_ys, uint32_t coarse_cs, uint32_t coarse_h,
+                                uint32_t fine_ys, uint32_t fine_cs, uint32_t fine_h) {
+    if (fine_ys == 0u || fine_cs == 0u || coarse_ys % fine_ys != 0u)
+        return 0u;
+    uint32_t k = coarse_ys / fine_ys;
+    if (k < 2u || k > 8u || coarse_cs != k * fine_cs)
+        return 0u;
+    uint32_t base_h = fine_h / k;
+    uint32_t lo_h = (base_h > 16u) ? (base_h - 16u) : 1u;
+    uint32_t hi_h = ((fine_h + k - 1u) / k) + 16u;
+    if (coarse_h < lo_h || coarse_h > hi_h)
+        return 0u;
+    return k;
+}
+
+/* 行 0 的 4 点 FNV-1a 指纹：抽样估算帧与整帧都会烘焙行 0，
+ * 用它识别“ISP 已把新照片写进复用的 DRAM 池缓冲”，避免把新照片误判为旧趟次而跳过。 */
+static uint32_t sample_row0_fp(uint32_t y_va, uint32_t c_va, uint32_t w,
+                               int y_cached, int c_cached, int do_inv) {
+    uint32_t h = 0x811C9DC5u;
+    uint32_t max_off = (w >= 4u) ? ((w - 4u) & ~3u) : 0u;
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        uint32_t off = ((max_off * i) / 3u) & ~3u;
+        uint32_t ya = y_va + off;
+        uint32_t ca = c_va + off;
+        if (do_inv) {
+            if (y_cached) s_api->dcache_clean_inv(ya & ~31u, 32u);
+            if (c_cached) s_api->dcache_clean_inv(ca & ~31u, 32u);
+            if (y_cached || c_cached) __asm__ volatile("dsb sy" ::: "memory");
+        }
+        h = (h ^ *(const volatile uint32_t *)(uintptr_t)ya) * 0x01000193u;
+        h = (h ^ *(const volatile uint32_t *)(uintptr_t)ca) * 0x01000193u;
+    }
+    return h;
+}
+
+/* 公平排队锁：两个 CDU 通道并发调用时严格按序串行处理，绝不丢趟次。 */
+static void cdu_lock_acquire(void) {
+    uint32_t my_ticket = __sync_fetch_and_add(&s_cdu_lock_next, 1u);
+    uint32_t spins = 0u;
+    while (s_cdu_lock_now != my_ticket) {
+        if (++spins < 1024u) {
+            __asm__ volatile("yield" ::: "memory");
+        } else {
+            rtos_tslp_tsk_fn fn_tslp = (rtos_tslp_tsk_fn)(uintptr_t)FN_TSLP_TSK;
+            (void)fn_tslp(1); /* 让出 1ms，避免双核自旋互相拖死 */
+            spins = 0u;
+        }
+    }
+    __asm__ volatile("dmb sy" ::: "memory");
+}
+
+static void cdu_lock_release(void) {
+    __asm__ volatile("dmb sy" ::: "memory");
+    s_cdu_lock_now = s_cdu_lock_now + 1u;
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
 static void lut17_cdu_process(uint8_t site, void *param) {
     if (!param)
         return;
@@ -2304,6 +2648,10 @@ static void lut17_cdu_process(uint8_t site, void *param) {
     uint32_t fmt_44   = get32_le(p + 0x44u);
     uint32_t fmt_48   = get32_le(p + 0x48u);
     uint32_t dual_4c  = get32_le(p + 0x4Cu);
+    /* 03_program @ 0x0689011E / 0x068245B0：param+0x58==1（CDU 硬件 dummy/位计数模式）
+     * 或 param+0x74==0xFFFFFFFF 表示这是硬件码率估算帧。 */
+    int      hw_is_est = (get32_le(p + 0x58u) != 0u) || (get32_le(p + 0x74u) == 0xFFFFFFFFu);
+    uint32_t prev_idx  = (ch < CDU_PREV_SLOTS) ? ch : (ch & 1u);
 
     uint32_t slot = s_diag_wr % DIAG_RING_MAX;
     Lut17DiagRec *rec = &s_diag_ring[slot];
@@ -2325,6 +2673,9 @@ static void lut17_cdu_process(uint8_t site, void *param) {
     rec->y_sample = 0u;
     rec->c_sample = 0u;
     rec->dt_ms    = 0u;
+    rec->y_smp    = 0u;
+    rec->y_smp0   = 0u;
+    rec->wait_ms  = 0u;
 
     int do_stamp = (s_stamp_fmt > 0);
     int do_lut   = (s_enabled && s_lut_ready && s_strength > 0);
@@ -2333,53 +2684,134 @@ static void lut17_cdu_process(uint8_t site, void *param) {
     uint8_t photo_style = *(const volatile uint8_t *)(uintptr_t)ADDR_PHOTO_STYLE;
     /* 仅 V-Log(0x0A)/HLG(0x0B)。注意：0x1E..0x27 实为主预设格调(生动/自然/平坦/单色…)，不能放行 */
     int style_ok = s_all_styles || (photo_style == 0x0Au) || (photo_style == 0x0Bu);
+    /* 已登记基准格调但当前照片格调不一致：本次拍摄临时禁止套用 LUT */
+    if (s_mode >= 1 && (uint32_t)s_mode <= s_catalog_cnt) {
+        uint8_t b = s_catalog[s_mode - 1].base;
+        if (b != 0u && !base_matches(b))
+            style_ok = 0;
+    }
     if (!style_ok)
         do_lut = 0;
 
     if (!do_lut && !do_stamp) {
-        s_prev_y_va = 0u;
         uint8_t st = (!s_enabled || !s_lut_ready || s_strength <= 0) ? 1u : 2u;
+        s_prev[prev_idx].y_va = 0u;
         rec->status = st;
         s_last_skip = (uint32_t)st;
+        s_st_cnt[st]++;
         s_diag_wr++;
         return;
     }
 
-    /* Filter: semi-planar Y+CbCr (packed==0), still/review photos (>= 1024x512, even dims) */
-    if (packed != 0u || w < 1024u || w > 8192u || (w & 1u) ||
-        h < 512u || h > 6144u || (h & 1u) ||
-        y_stride < w || y_stride > 16384u || c_stride < w || c_stride > 16384u) {
-        /* Any different frame (including 160x120 EXIF thumb!) resets Pass-2 dedup cleanly */
-        s_prev_y_va = 0u;
+    /* Filter: semi-planar Y+CbCr (packed==0), 主图 + 内嵌预览/缩略图。
+     * 允许“行抽样估算帧”（y_stride = k*nat_stride，k=2..8，实测 4272x800 / ys=13056）：
+     * 它是码率控制的第一遍，必须与最终整帧按行相位配合烘焙，否则规划与实际内容不一致
+     * 会导致 JPEG 截断。
+     * 1920x1080 MPF 预览与 160x120 EXIF 缩略图同样写进 JPEG：相机回放优先显示它们，
+     * 若跳过则回放看起来“没套 LUT”（文件主图却是套过的），故一并烘焙。 */
+    if (packed != 0u || w < 128u || w > 8192u || (w & 1u) ||
+        h < 96u || h > 6144u || (fmt_48 == 0u && (h & 1u)) || w * h < 12000u ||
+        y_stride < w || y_stride > 32768u ||
+        c_stride < w || c_stride > 32768u) {
+        s_prev[prev_idx].y_va = 0u;
         rec->status = 3u;
         s_last_skip = 3u;
+        s_st_cnt[3u]++;
         s_diag_wr++;
         return;
     }
 
-    uint32_t c_h     = (fmt_48 != 0u) ? h : (h >> 1);
-    uint32_t y_bytes = y_stride * h;
-    uint32_t c_bytes = c_stride * c_h;
+    uint32_t nat_stride = (w + 127u) & ~127u;
+    int      decimated  = (y_stride >= 2u * nat_stride && c_stride >= 2u * nat_stride);
+    int      is_est     = hw_is_est || decimated;
+
+    uint32_t bake_h   = h;
+    uint32_t c_h      = (fmt_48 != 0u) ? bake_h : (bake_h >> 1);
+    uint32_t row_span = (w + 31u) & ~31u;
+    uint32_t y_bytes  = (bake_h - 1u) * y_stride + row_span;
+    uint32_t c_bytes  = (c_h - 1u) * c_stride + row_span;
     int y_cached = 0, c_cached = 0;
     uint32_t y_va = cdu_addr_to_cpu_va(y_addr, y_bytes, &y_cached);
     uint32_t c_va = cdu_addr_to_cpu_va(c_addr, c_bytes, &c_cached);
+
+    /* 抽样估算帧高度可能按 8 行 MCU 向上取整而越过紧排的 C 平面：按 C 平面起点夹紧 */
+    if (y_va != 0u && c_va != 0u && decimated && fmt_48 != 0u &&
+        y_va < c_va && y_va + y_bytes > c_va && c_va > y_va + row_span) {
+        uint32_t max_rows = ((c_va - y_va - row_span) / y_stride) + 1u;
+        if (max_rows < bake_h && max_rows >= 512u && (bake_h - max_rows) <= 16u) {
+            bake_h  = max_rows;
+            c_h     = bake_h;
+            y_bytes = (bake_h - 1u) * y_stride + row_span;
+            c_bytes = (c_h - 1u) * c_stride + row_span;
+        }
+    }
+
     rec->y_va   = y_va;
     rec->cached = (uint8_t)((y_cached ? 1u : 0u) | (c_cached ? 2u : 0u));
 
     if (y_va == 0u || c_va == 0u ||
         !(y_va + y_bytes <= c_va || c_va + c_bytes <= y_va)) {
-        s_prev_y_va = 0u;
+        s_prev[prev_idx].y_va = 0u;
         rec->status = 4u;
         s_last_skip = 4u;
+        s_st_cnt[4u]++;
         s_diag_wr++;
         return;
     }
 
-    /* Deduplicate Panasonic 2-pass rate-control retries on the EXACT same frame buffer! */
-    if (y_va == s_prev_y_va && c_va == s_prev_c_va && w == s_prev_w && h == s_prev_h) {
-        rec->status = 5u; /* SKIP_DUP (already baked in Pass 1!) */
-        s_diag_wr++;
-        return;
+    /* 【白底/灰底诊断】在“任何处理之前”采样 Y 平面的 4 行（0 / 1/3 / 2/3 / 末行），
+     * 列取 w/2 并对齐 64B。若照片底部大片纯灰（sd=0），这里能直接判定灰是
+     * “进入钩子时就已是灰”（采集未写完/缓冲初始化）还是“被我们写坏”。
+     * 注意：该采样必须在 ch!=0 提前返回之前执行，才能对比两遍编码的缓冲状态。 */
+    {
+        uint32_t scol = (w >> 1) & ~63u;
+        const uint32_t rr[4] = { 0u, bake_h / 3u, (bake_h * 2u) / 3u, bake_h - 1u };
+        uint32_t s4 = 0u;
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            uint32_t a = y_va + rr[k] * y_stride + scol;
+            if (y_cached) s_api->dcache_clean_inv(a, 64u);
+            s4 |= (uint32_t)(*(const volatile uint8_t *)(uintptr_t)a) << (k * 8u);
+        }
+        rec->y_smp = s4;
+        rec->y_smp0 = s4;
+    }
+
+    rec->wait_ms = 0u;
+
+    /* 【采集就绪等待】若底部三行共 24 个采样点仍全部等于 0x80（相机的中性填充值），
+     * 说明这一帧的读出/写入还没结束。此时必须让出 CPU 让其跑完，否则会把
+     * “下半张空白底”原样编进 JPEG——实拍表现就是照片下半截整片纯灰、断在半途。
+     * 让出后重新采样，日志 wsmp→ysmp 的差异可确认等待是否真的生效。 */
+    {
+        rtos_tslp_tsk_fn fn_tslp = (rtos_tslp_tsk_fn)(uintptr_t)FN_TSLP_TSK;
+        uint32_t waited = 0u;
+        for (;;) {
+            const uint32_t rr3[3] = { bake_h - 1u, (bake_h * 15u) / 16u, (bake_h * 7u) / 8u };
+            int any = 0;
+            for (uint32_t r = 0u; r < 3u && !any; ++r) {
+                uint32_t base = y_va + rr3[r] * y_stride;
+                for (uint32_t k = 0u; k < 8u; ++k) {
+                    uint32_t a = base + (((w * (2u * k + 1u)) / 16u) & ~63u);
+                    if (y_cached) s_api->dcache_clean_inv(a, 64u);
+                    if (*(const volatile uint8_t *)(uintptr_t)a != 0x80u) { any = 1; break; }
+                }
+            }
+            if (any || waited >= 150u) break;
+            (void)fn_tslp(1); /* 让出 1ms，给采集/缓存回写任务时间片 */
+            waited++;
+        }
+        rec->wait_ms = (uint16_t)waited;
+        {
+            uint32_t scol = (w >> 1) & ~63u;
+            const uint32_t rr[4] = { 0u, bake_h / 3u, (bake_h * 2u) / 3u, bake_h - 1u };
+            uint32_t s4 = 0u;
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                uint32_t a = y_va + rr[k] * y_stride + scol;
+                if (y_cached) s_api->dcache_clean_inv(a, 64u);
+                s4 |= (uint32_t)(*(const volatile uint8_t *)(uintptr_t)a) << (k * 8u);
+            }
+            rec->y_smp = s4;
+        }
     }
 
     /* Capture first 4 raw Y & C bytes (invalidate 1 line first if cached) */
@@ -2389,10 +2821,65 @@ static void lut17_cdu_process(uint8_t site, void *param) {
     rec->y_sample = *(const volatile uint32_t *)(uintptr_t)y_va;
     rec->c_sample = *(const volatile uint32_t *)(uintptr_t)c_va;
 
+    /* 趟次判定：同一块 Y/C 缓冲会被码率控制多次编码，且每次都经过本钩子。
+     * 必须保证每条物理行只被烘焙一次：
+     *   (a) 完全相同的重试（几何一致且行 0 指纹未变）      -> 跳过 st=5
+     *   (b) 已烘焙整帧之后又来一个行抽样回放视图            -> 跳过 st=5
+     *   (c) 行抽样估算帧之后的整帧                          -> 只烘剩余行相位 st=6
+     * 硬件估算帧出现在上一张已完成整帧之后，说明是复用同一 DRAM 池的新照片，绝不跳过。 */
+    uint32_t skip_step    = 0u;
+    uint32_t prev_baked_h = 0u;
+    int      matched_slot = -1;
+    for (uint32_t n = 0u; n < CDU_PREV_SLOTS; ++n) {
+        uint32_t m = (prev_idx + n) % CDU_PREV_SLOTS;
+        CduPrevState *ps = &s_prev[m];
+        if (ps->y_va == 0u || y_va != ps->y_va || c_va != ps->c_va || w != ps->w)
+            continue;
+        if (hw_is_est && !ps->is_est)
+            break; /* 整帧编码完成后复用缓冲的新照片 */
+        if (ps->cfg_gen != s_cfg_gen)
+            break; /* LUT/强度/抖动/日期戳设置已改变 */
+        uint32_t cur_fp = sample_row0_fp(y_va, c_va, w, y_cached, c_cached, 1);
+        if (cur_fp != ps->row0_fp)
+            break; /* ISP DMA 已把新像素写进复用的缓冲 */
+        if (h == ps->h && y_stride == ps->ys && c_stride == ps->cs) {
+            if (!is_est)
+                ps->is_est = 0u;
+            rec->status = 5u; /* 同一帧重复趟次，已烘焙 */
+            s_st_cnt[5u]++;
+            s_diag_wr++;
+            return;
+        }
+        if (!hw_is_est && !ps->is_est &&
+            decimation_step(y_stride, c_stride, h, ps->ys, ps->cs, ps->h) != 0u) {
+            rec->status = 5u; /* 已烘焙整帧的抽样回放 */
+            s_st_cnt[5u]++;
+            s_diag_wr++;
+            return;
+        }
+        if (fmt_48 != 0u && !decimated && ps->is_est) {
+            uint32_t k = decimation_step(ps->ys, ps->cs, ps->h, y_stride, c_stride, h);
+            if (k > 1u) {
+                skip_step    = k;
+                prev_baked_h = ps->baked_h;
+                matched_slot = (int)m;
+            }
+        }
+        break;
+    }
+
+    if (decimated && (fmt_48 == 0u || !do_lut || !s_est_prebake)) {
+        rec->status = 7u; /* 抽样估算视图，未烘焙 */
+        s_last_skip = 7u;
+        s_st_cnt[7u]++;
+        s_diag_wr++;
+        return;
+    }
+
     /* Start s5_prof.h hardware profiling session (1ms RTOS tick @ 0x08AB6394 + PMCCNTR + MMU PAR) */
     static const char *const PROF_NAMES[PROF_PH_CNT] = { "inv", "pix", "cln", "wait", "stmp" };
     S5ProfSession cur_prof;
-    s5_prof_begin(&cur_prof, PROF_NAMES, (uint8_t)PROF_PH_CNT, w, h,
+    s5_prof_begin(&cur_prof, PROF_NAMES, (uint8_t)PROF_PH_CNT, w, bake_h,
                   y_va, (uint32_t)(uintptr_t)s_lut_buf.ycbcr);
     cur_prof.unit_phase_idx = PROF_PH_PIX;
     cur_prof.flags          = (uint8_t)((y_cached ? 1u : 0u) | (c_cached ? 2u : 0u));
@@ -2401,20 +2888,38 @@ static void lut17_cdu_process(uint8_t site, void *param) {
     if (do_lut) {
         rec->grid = s_lut_grid;
         int use_dith = (s_dither != 0);
-        if (fmt_48 != 0u) {
-            apply_lut17_nv16(y_va, c_va, w, h, y_stride, c_stride, y_cached, c_cached, use_dith, &cur_prof);
+        if (fmt_48 != 0u && skip_step > 1u) {
+            /* (c) 补烘估算帧没覆盖到的行相位 ph=1..k-1，再补 phase0 的尾部行
+             * （估算帧可能按 8 行 MCU 向下取整，导致 phase0 缺几行）。 */
+            for (uint32_t ph = 1u; ph < skip_step && ph < bake_h; ++ph) {
+                uint32_t sub_h = (bake_h - ph + skip_step - 1u) / skip_step;
+                apply_lut17_nv16(y_va + ph * y_stride, c_va + ph * c_stride, w, sub_h,
+                                 y_stride * skip_step, c_stride * skip_step,
+                                 y_cached, c_cached, use_dith, &cur_prof);
+            }
+            uint32_t ph0_total = (bake_h + skip_step - 1u) / skip_step;
+            if (prev_baked_h < ph0_total) {
+                uint32_t tail_h  = ph0_total - prev_baked_h;
+                uint32_t r_phys0 = prev_baked_h * skip_step;
+                apply_lut17_nv16(y_va + r_phys0 * y_stride, c_va + r_phys0 * c_stride,
+                                 w, tail_h, y_stride * skip_step, c_stride * skip_step,
+                                 y_cached, c_cached, use_dith, &cur_prof);
+            }
+        } else if (fmt_48 != 0u) {
+            apply_lut17_nv16(y_va, c_va, w, bake_h, y_stride, c_stride, y_cached, c_cached, use_dith, &cur_prof);
         } else {
             uint32_t tc0 = s5_prof_cyc();
-            apply_lut17_nv12(y_va, c_va, w, h, y_stride, c_stride, y_cached, c_cached, use_dith);
+            apply_lut17_nv12(y_va, c_va, w, bake_h, y_stride, c_stride, y_cached, c_cached, use_dith);
             s5_prof_add_cyc(&cur_prof, PROF_PH_PIX, s5_prof_cyc() - tc0);
         }
     }
 
-    /* Apply Retro 35mm Film Camera Quartz Red Date Stamp AFTER LUT (keeps red glow on B&W too!) */
-    if (do_stamp) {
+    /* Apply Retro 35mm Film Camera Quartz Red Date Stamp AFTER LUT (keeps red glow on B&W too!)
+     * 抽样估算帧的几何不是照片几何，绝不盖章；后续整帧会覆盖所有行。 */
+    if (do_stamp && !decimated) {
         uint32_t ts0 = s5_prof_cyc();
-        apply_quartz_date_stamp(y_va, c_va, w, h, y_stride, c_stride,
-                                fmt_48, y_cached, c_cached, !do_lut);
+        apply_quartz_date_stamp(y_va, c_va, w, bake_h, y_stride, c_stride,
+                                fmt_48, y_cached, c_cached, (!do_lut || skip_step > 1u));
         s5_prof_add_cyc(&cur_prof, PROF_PH_STMP, s5_prof_cyc() - ts0);
     }
     __asm__ volatile("dsb sy" ::: "memory");
@@ -2423,18 +2928,33 @@ static void lut17_cdu_process(uint8_t site, void *param) {
     rec->dt_ms = cur_prof.dt_ms;
 
     /* Preserve the largest still frame (e.g. 6000x4000) so smaller previews (1920x1280) never clobber it */
-    if (s_prof.dim_w == 0u || (w * h) >= (s_prof.dim_w * s_prof.dim_h))
+    if (!decimated && (s_prof.dim_w == 0u || (w * bake_h) >= (s_prof.dim_w * s_prof.dim_h)))
         s5_prof_copy(&s_prof, &cur_prof);
 
-    rec->status = 0u;
+    rec->status = (skip_step > 1u) ? 6u : 0u;
+    s_st_cnt[rec->status]++;
     s_diag_wr++;
 
-    s_prev_y_va = y_va;
-    s_prev_c_va = c_va;
-    s_prev_w    = w;
-    s_prev_h    = h;
+    /* 记录本次烘焙后的行 0 指纹与已烘行数，供同一帧后续趟次判重/补烘 */
+    uint32_t post_fp = sample_row0_fp(y_va, c_va, w, y_cached, c_cached, 0);
+    if (matched_slot >= 0 && (uint32_t)matched_slot != prev_idx)
+        s_prev[matched_slot].y_va = 0u;
+    {
+        CduPrevState *ps = &s_prev[prev_idx];
+        ps->y_va    = y_va;
+        ps->c_va    = c_va;
+        ps->w       = w;
+        ps->h       = h;
+        ps->ys      = y_stride;
+        ps->cs      = c_stride;
+        ps->row0_fp = post_fp;
+        ps->baked_h = bake_h;
+        ps->cfg_gen = s_cfg_gen;
+        ps->is_est  = (uint8_t)(is_est ? 1u : 0u);
+    }
 
-    s_jpg_hits++;
+    if (!decimated)
+        s_jpg_hits++;
     s_last_skip = 0u;
     s_last_w    = w;
     s_last_h    = h;
@@ -2442,28 +2962,41 @@ static void lut17_cdu_process(uint8_t site, void *param) {
 
 static uint32_t lut17_cdu_hook_a(void *param) {
     s_calls_a++;
-    /* 并发/重入保护：上一张仍在处理时直接直通，避免共享 s_job/active_mask 竞态导致死锁 */
-    if (__sync_lock_test_and_set(&s_enc_busy, 1)) {
-        return s_next_cdu_a ? s_next_cdu_a(param) : 0x12Cu;
-    }
+    /* 并发时排队串行处理（绝不直通跳过，否则会漏烘整个趟次） */
+    cdu_lock_acquire();
     lut17_cdu_process('A', param);
-    __sync_lock_release(&s_enc_busy);
+    cdu_lock_release();
     return s_next_cdu_a ? s_next_cdu_a(param) : 0x12Cu;
 }
 
 static uint32_t lut17_cdu_hook_b(void *param) {
     s_calls_b++;
-    if (__sync_lock_test_and_set(&s_enc_busy, 1)) {
-        return s_next_cdu_b ? s_next_cdu_b(param) : 0x12Cu;
-    }
+    cdu_lock_acquire();
     lut17_cdu_process('B', param);
-    __sync_lock_release(&s_enc_busy);
+    cdu_lock_release();
     return s_next_cdu_b ? s_next_cdu_b(param) : 0x12Cu;
 }
 
 static int lut17_lv_style_gate(uint32_t style) {
     int ret = s_next_style ? s_next_style(style) : 0;
-    if (ret == 0 && s_lv_sync && s_enabled && s_beef_ready) {
+    s_gate_n++;
+    s_gate_last = style;
+    /* 相机用非 V-Log/HLG 格调（含回放/JPEG 解码路径）询问时：立即还原原厂取景槽位，
+     * 回放画面只看文件本身，不再叠加我们的取景 LUT；退出回放回到 V-Log 后由
+     * sync_liveview_isp() 依据开关状态重新套上。 */
+    int base_bad = 0;
+    if (s_mode >= 1 && (uint32_t)s_mode <= s_catalog_cnt) {
+        uint8_t b = s_catalog[s_mode - 1].base;
+        if (b != 0u && !base_matches(b))
+            base_bad = 1;
+    }
+    if (base_bad || (!s_all_styles && style != 0x0Au && style != 0x0Bu))
+        restore_lv_slot();
+    else if (s_enabled && s_beef_ready && !s_lv_applied) {
+        s_in_pb = 0;          /* 回到 V-Log 取景即视为已退出回放 */
+        sync_liveview_isp(); /* 按开关状态重新套上 */
+    }
+    if (ret == 0 && !base_bad && s_enabled && s_beef_ready) {
         if (s_all_styles || style == 0x0Au || style == 0x0Bu)
             return 1;
     }
@@ -2517,6 +3050,49 @@ static int flush_diag_log(void) {
     }
     str_append(s_log_buf, &pos, cap, "\r\n");
 
+    /* 照片处理耗时汇总：只统计真正执行过 LUT/图章的编码帧（status==0），
+     * dt 为 hook 进入->返回的墙钟时间（1ms RTOS tick），用于判断单张照片卡顿时长。 */
+    {
+        uint32_t total0 = s_diag_wr;
+        uint32_t start0 = (total0 > DIAG_RING_MAX) ? (total0 - DIAG_RING_MAX) : 0u;
+        uint32_t n = 0u, sum = 0u, mx = 0u, last = 0u;
+        for (uint32_t idx = start0; idx < total0; ++idx) {
+            const Lut17DiagRec *r = &s_diag_ring[idx % DIAG_RING_MAX];
+            if (r->status != 0u) continue;
+            n++;
+            sum += r->dt_ms;
+            if (r->dt_ms > mx) mx = r->dt_ms;
+            last = r->dt_ms;
+        }
+        str_append(s_log_buf, &pos, cap, "photo: frames=");
+        str_append_u32(s_log_buf, &pos, cap, n);
+        str_append(s_log_buf, &pos, cap, " avg=");
+        str_append_u32(s_log_buf, &pos, cap, n ? (sum / n) : 0u);
+        str_append(s_log_buf, &pos, cap, "ms max=");
+        str_append_u32(s_log_buf, &pos, cap, mx);
+        str_append(s_log_buf, &pos, cap, "ms last=");
+        str_append_u32(s_log_buf, &pos, cap, last);
+        str_append(s_log_buf, &pos, cap, "ms (hook wall clock, 1ms tick)\r\n");
+        /* 各结束路径累计（判断“灰片/漏渲染”到底走的是哪条分支） */
+        str_append(s_log_buf, &pos, cap, "stat: ok=");
+        str_append_u32(s_log_buf, &pos, cap, s_st_cnt[0]);
+        str_append(s_log_buf, &pos, cap, " off=");
+        str_append_u32(s_log_buf, &pos, cap, s_st_cnt[1]);
+        str_append(s_log_buf, &pos, cap, " style=");
+        str_append_u32(s_log_buf, &pos, cap, s_st_cnt[2]);
+        str_append(s_log_buf, &pos, cap, " fmt=");
+        str_append_u32(s_log_buf, &pos, cap, s_st_cnt[3]);
+        str_append(s_log_buf, &pos, cap, " addr=");
+        str_append_u32(s_log_buf, &pos, cap, s_st_cnt[4]);
+        str_append(s_log_buf, &pos, cap, " dup=");
+        str_append_u32(s_log_buf, &pos, cap, s_st_cnt[5]);
+        str_append(s_log_buf, &pos, cap, " part=");
+        str_append_u32(s_log_buf, &pos, cap, s_st_cnt[6]);
+        str_append(s_log_buf, &pos, cap, " dec=");
+        str_append_u32(s_log_buf, &pos, cap, s_st_cnt[7]);
+        str_append(s_log_buf, &pos, cap, "\r\n");
+    }
+
     s5_prof_format_report(&s_prof, "par_y", "par_lut", s_log_buf, &pos, cap);
 
     uint32_t total = s_diag_wr;
@@ -2552,6 +3128,12 @@ static int flush_diag_log(void) {
         str_append_hex32(s_log_buf, &pos, cap, r->y_sample);
         str_append(s_log_buf, &pos, cap, " c0=");
         str_append_hex32(s_log_buf, &pos, cap, r->c_sample);
+        str_append(s_log_buf, &pos, cap, " wsmp=");
+        str_append_hex32(s_log_buf, &pos, cap, r->y_smp0);
+        str_append(s_log_buf, &pos, cap, " ysmp=");
+        str_append_hex32(s_log_buf, &pos, cap, r->y_smp);
+        str_append(s_log_buf, &pos, cap, " wt=");
+        str_append_u32(s_log_buf, &pos, cap, r->wait_ms);
         str_append(s_log_buf, &pos, cap, "\r\n");
     }
 
@@ -2642,6 +3224,13 @@ static int flush_diag_log(void) {
         str_append(s_log_buf, &pos, cap, " all=");
         str_append_u32(s_log_buf, &pos, cap, (uint32_t)s_all_styles);
         str_append(s_log_buf, &pos, cap, "\r\n");
+        str_append(s_log_buf, &pos, cap, "gate: n=");
+        str_append_u32(s_log_buf, &pos, cap, s_gate_n);
+        str_append(s_log_buf, &pos, cap, " last=0x");
+        str_append_hex32(s_log_buf, &pos, cap, s_gate_last);
+        str_append(s_log_buf, &pos, cap, " lv=");
+        str_append_u32(s_log_buf, &pos, cap, (uint32_t)s_lv_applied);
+        str_append(s_log_buf, &pos, cap, "\r\n");
     }
     /* 后拨盘逐次序列：每项 1/2 = (pkt0|1|3)>>26，后缀 V=悬浮条开 -=关，按调用顺序 */
     str_append(s_log_buf, &pos, cap, "rseq: n=");
@@ -2694,21 +3283,31 @@ static int32_t get_i32(void *ctx) { return *(int32_t *)ctx; }
 static void set_enabled(void *ctx, int32_t v) {
     (void)ctx;
     s_enabled = v ? 1 : 0;
+    /* 持久化总开关：否则每次开机 s_enabled 复位为 1，关闭状态下取景仍会自动套 LUT */
+    if (s_api && s_kv != S5_KV_INVALID_HANDLE)
+        (void)s_api->kv_set_i32(s_kv, "enabled", s_enabled);
     sync_liveview_isp();
 }
 
 static void set_mode(void *ctx, int32_t v) {
     (void)ctx;
+    const int32_t prev = s_mode;
     if (s_catalog_cnt == 0u) {
-        v = 0;
-    } else if (v < 0) {
-        v = 0;
+        v = MODE_OFF;
+    } else if (v < 1) {
+        v = 1; /* 不再提供“关闭/直通”档位：关闭请用“启用直出LUT”总开关 */
     } else if (v > (int32_t)s_catalog_cnt) {
         v = (int32_t)s_catalog_cnt;
     }
     s_mode = v;
     s_prof.dim_w = 0u; /* refresh profiler snapshot cleanly when switching 17^3 <-> 33^3 */
     apply_current_mode();
+    /* 值真正变化才落盘：避免开机 cfg_load 回填同一值造成多余的 SD 写（也会打乱 KV A/B 代次）。
+     * 记住本次选择后，下次开机默认沿用同一个 LUT。 */
+    if (s_mode != prev && s_api && s_kv != S5_KV_INVALID_HANDLE) {
+        (void)s_api->kv_set_i32(s_kv, "lut_mode", s_mode);
+        (void)s_api->kv_flush();
+    }
     if (s_sd_err != 0u && s_api) {
         if (s_sd_err == 1u)      s_api->ui_toast("S5L 读取失败", 1600u);
         else if (s_sd_err == 2u) s_api->ui_toast("S5L 文件头或大小异常", 1600u);
@@ -2723,11 +3322,7 @@ static void format_mode(void *ctx, char *buf, uint32_t max_len) {
         str_copy(buf, "无可用S5L", max_len);
         return;
     }
-    if (s_mode <= 0) {
-        str_copy(buf, "关闭 (直通)", max_len);
-        return;
-    }
-    uint32_t idx = (uint32_t)s_mode;
+    uint32_t idx = (uint32_t)((s_mode > 0) ? s_mode : 1);
     if (idx > s_catalog_cnt) idx = s_catalog_cnt;
     str_append_u32(buf, &pos, max_len, idx);
     str_append(buf, &pos, max_len, "/");
@@ -2756,6 +3351,48 @@ static void set_strength(void *ctx, int32_t v) {
 static void set_dither(void *ctx, int32_t v) {
     (void)ctx;
     s_dither = v ? 1 : 0;
+    s_cfg_gen++;
+}
+
+/* 预烘估算帧开关：关=兼容旧版观感（估算帧不烘，但可能重新出现 JPEG 截断） */
+static void set_est_prebake(void *ctx, int32_t v) {
+    (void)ctx;
+    s_est_prebake = v ? 1 : 0;
+    s_cfg_gen++;
+    for (uint32_t i = 0u; i < CDU_PREV_SLOTS; ++i)
+        s_prev[i].y_va = 0u; /* 作废旧趟次记录，避免切换后误判 */
+}
+
+/* 高光中性保护开关：修改后必须从 SD 重新加载 LUT 再重建，避免在已改表上二次叠加 */
+static void set_hl_neutral(void *ctx, int32_t v) {
+    (void)ctx;
+    s_hl_neutral = v ? 1 : 0;
+    apply_current_mode();
+}
+
+/* 高光保护阈值（输出 Y，越小保护范围越大） */
+static void set_hl_thr(void *ctx, int32_t v) {
+    (void)ctx;
+    if (v < 128) v = 128;
+    if (v > 250) v = 250;
+    s_hl_thr = v;
+    apply_current_mode();
+}
+
+/* 暗部中性保护开关：修复“暗光下的白色泛红” */
+static void set_sh_neutral(void *ctx, int32_t v) {
+    (void)ctx;
+    s_sh_neutral = v ? 1 : 0;
+    apply_current_mode();
+}
+
+/* 暗部保护阈值（输出 Y，越大保护范围越大） */
+static void set_sh_thr(void *ctx, int32_t v) {
+    (void)ctx;
+    if (v < 0) v = 0;
+    if (v > 220) v = 220;
+    s_sh_thr = v;
+    apply_current_mode();
 }
 
 static void set_all_styles(void *ctx, int32_t v) {
@@ -2764,17 +3401,12 @@ static void set_all_styles(void *ctx, int32_t v) {
     sync_liveview_isp();
 }
 
-static void set_lv_sync(void *ctx, int32_t v) {
-    (void)ctx;
-    s_lv_sync = v ? 1 : 0;
-    sync_liveview_isp();
-}
-
 static void set_stamp_fmt(void *ctx, int32_t v) {
     (void)ctx;
     if (v < 0) v = 0;
     if (v > 6) v = 6;
     s_stamp_fmt = v;
+    s_cfg_gen++;
 }
 
 static void format_stamp_fmt(void *ctx, char *buf, uint32_t max_len) {
@@ -2793,6 +3425,7 @@ static void set_stamp_size(void *ctx, int32_t v) {
     if (v < 0) v = 0;
     if (v > 2) v = 2;
     s_stamp_size = v;
+    s_cfg_gen++;
 }
 
 static void set_smp_en(void *ctx, int32_t v) {
@@ -2871,6 +3504,17 @@ static uint32_t rt_std_mask(uint32_t w) {
     return 0u;
 }
 
+/* 确认当前 LUT 的基准照片格调，写入 SD 查找表（BASE.TXT） */
+static void rt_pick_confirm(void) {
+    if (s_mode >= 1 && (uint32_t)s_mode <= s_catalog_cnt) {
+        s_catalog[s_mode - 1].base = (uint8_t)s_pick_val;
+        base_save_table();
+        if (s_api) s_api->ui_toast("格调已保存", 1200u);
+    }
+    s_rt_pick = 0;
+    if (s_api) s_api->ui_invalidate();
+}
+
 /* 生成悬浮条标题文本：「< 序号/总数 名称 >」 */
 static void rt_build_title(char *buf, uint32_t cap) {
     uint32_t pos = 0u;
@@ -2884,28 +3528,39 @@ static void rt_build_title(char *buf, uint32_t cap) {
         str_append(buf, &pos, cap, "/");
         str_append_u32(buf, &pos, cap, s_catalog_cnt);
         str_append(buf, &pos, cap, " ");
+        uint8_t cur_base = 0u;
+        if (s_mode >= 1 && (uint32_t)s_mode <= s_catalog_cnt)
+            cur_base = s_catalog[s_mode - 1].base;
+        if (cur_base != 0u) {
+            str_append(buf, &pos, cap, base_name(cur_base));
+            str_append(buf, &pos, cap, " ");
+        }
         str_append(buf, &pos, cap, s_active_title);
+        if (cur_base != 0u && !base_matches(cur_base))
+            str_append(buf, &pos, cap, " [禁止]");
     }
     if (s_rt_bypass) str_append(buf, &pos, cap, " (对比)");
     str_append(buf, &pos, cap, " >");
 }
 
-/* 拨盘/左右切换：0=关闭直通，1..总数=对应 SD LUT（循环） */
+/* 拨盘/左右切换：只在 1..总数 之间循环（关闭请用“启用直出LUT”总开关） */
 static void rt_step(int32_t d) {
     if (s_catalog_cnt == 0u) return;
-    int32_t n = (int32_t)s_catalog_cnt + 1;
+    int32_t n = (int32_t)s_catalog_cnt;
     int32_t v = s_mode + d;
-    if (v < 0)     v = n - 1;
-    if (v >= n)    v = 0;
+    if (v < 1)     v = n;
+    if (v > n)     v = 1;
     set_mode(0, v);
+    s_rt_pick = 0; /* 切换 LUT 后回到普通显示，基准格调在按 SET 确认时再询问 */
     if (s_api) s_api->ui_invalidate();
 }
 
 /* 打开悬浮条：打开期间强制取景实时套用 LUT（不改用户持久配置） */
 static void rt_open(void) {
     if (!s_api || s_hud == S5_UI_INVALID_HANDLE) return;
+    if (s_in_pb) return; /* 回放期间不弹悬浮条 */
     /* LUT 直出已关闭时不允许弹出悬浮条（Fn2 不再生效） */
-    if (!s_enabled || s_mode == MODE_OFF) {
+    if (!s_enabled) {
         s_api->ui_toast("LUT 直出已关闭", 1200u);
         return;
     }
@@ -2916,6 +3571,15 @@ static void rt_open(void) {
     if (s_rt_visible) return;
     s_rt_visible = 1;
     s_rt_bypass  = 0;
+    /* 打开时只显示当前 LUT；仅在用户按 SET 确认时，若未登记基准格调才进入选择态 */
+    s_rt_pick  = 0;
+    s_pick_val = 1;
+    /* 丢弃打开前的陈旧触摸事件，避免一打开就误切换 */
+    s_tch_t      = *(volatile uint32_t *)(uintptr_t)(LUT17_TOUCH_STATE + LUT17_TOUCH_OFF_T);
+    s_tch_side   = 0;
+    s_tch_x      = -1;
+    s_tch_y      = -1;
+    s_tch_fire_t = s_tch_t;
     (void)s_api->ui_set_hud_visible(s_hud, 1);
     sync_liveview_isp();
     s_api->ui_invalidate();
@@ -2927,9 +3591,58 @@ static void rt_close(void) {
     if (!s_rt_visible) return;
     s_rt_visible = 0;
     s_rt_bypass  = 0;
+    s_rt_pick    = 0;
     (void)s_api->ui_set_hud_visible(s_hud, 0);
     sync_liveview_isp();
     s_api->ui_invalidate();
+}
+
+/* 触摸轮询：仅在悬浮条可见时，把落在左/右箭头命中区的“新触摸事件”转成一次切换。
+ * 固件没有独立“按下”标志，这里用“事件时间戳变化 + 坐标变化”做沿检测，只读不拦截。 */
+static void rt_touch_poll(void) {
+    if (s_rt_arrow_w <= 0 || s_rt_arrow_h <= 0) return;
+    uint32_t t = *(volatile uint32_t *)(uintptr_t)(LUT17_TOUCH_STATE + LUT17_TOUCH_OFF_T);
+    int32_t  x = (int32_t)*(volatile int32_t *)(uintptr_t)(LUT17_TOUCH_STATE + LUT17_TOUCH_OFF_X);
+    int32_t  y = (int32_t)*(volatile int32_t *)(uintptr_t)(LUT17_TOUCH_STATE + LUT17_TOUCH_OFF_Y);
+    if (t == s_tch_fire_t) return;                    /* 没有新事件 */
+    int moved = (x != s_tch_x) || (y != s_tch_y);
+    s_tch_t = t;
+    s_tch_x = x;
+    s_tch_y = y;
+    int32_t side = 0;
+    if (y >= s_rt_arrow_y && y < s_rt_arrow_y + s_rt_arrow_h) {
+        if (x >= s_rt_arrow_lx && x < s_rt_arrow_lx + s_rt_arrow_w)      side = 1;
+        else if (x >= s_rt_arrow_rx && x < s_rt_arrow_rx + s_rt_arrow_w) side = 2;
+    }
+    if (side == 0) { s_tch_side = 0; return; }         /* 区外：不消费，保持原逻辑 */
+    /* 同一侧连续事件只在“手指明显移动”后再次触发，避免按住时连跳 */
+    if (side == s_tch_side && !moved) { s_tch_fire_t = t; return; }
+    s_tch_side   = side;
+    s_tch_fire_t = t;
+    rt_step(side == 1 ? -1 : 1);
+}
+
+/* 用矩形切片拼出实心箭头（ABI 只有矩形接口，没有三角形/路径接口）：
+ * 头部按 11 条水平切片逐级收窄形成三角，箭杆一条矩形，红色与名称框一致。 */
+static void __attribute__((unused)) rt_draw_arrow(int32_t x0, int32_t y0, int32_t w, int32_t h, int left) {
+    int32_t hw = w * 5 / 11;         /* 箭头头部宽度 */
+    int32_t sh = h / 3;              /* 箭杆高度 */
+    int32_t cy = y0 + (h - sh) / 2;  /* 箭杆纵向居中 */
+    const int32_t n = 11;            /* 头部切片数 */
+    int32_t sh_h = h / n;
+    /* 全部矩形统一走 gfx_fill_rrect（内部按 surf_h 做 Y 翻转，与文字同一坐标系）。
+     * 绝不能再用 gfx_rect_rgba8：它底层是裸 vgClear，OpenVG 原点在左下、不做翻转，
+     * 会导致“文字在上方、边框跑到下方”，把底部原生界面图标整片盖住。 */
+    for (int32_t i = 0; i < n; ++i) {
+        int32_t d   = (i < n / 2) ? (n / 2 - i) : (i - n / 2);
+        int32_t cut = hw * d / (n / 2);
+        int32_t sx  = left ? (x0 + cut) : (x0 + w - hw + cut);
+        int32_t sw  = hw - cut;
+        if (sw > 0)
+            s_api->gfx_fill_rrect(sx, y0 + i * sh_h, sw, sh_h + 1, 0, 0xE01B24FFu);
+    }
+    if (left) s_api->gfx_fill_rrect(x0 + hw, cy, w - hw, sh, 0, 0xE01B24FFu);
+    else      s_api->gfx_fill_rrect(x0,      cy, w - hw, sh, 0, 0xE01B24FFu);
 }
 
 /* 取景叠加渲染：顶部信息条 + 底部软键提示（仅内存绘制，不读 SD） */
@@ -2945,43 +3658,116 @@ static void rt_hud_render(void *ctx, int32_t surf_w, int32_t surf_h) {
         uint32_t pos = 0u;
         line[0] = '\0';
         str_append(line, &pos, sizeof(line), "连按两次 Fn2 绑定热键");
-    } else {
-        /* 标题后缀显示当前 LUT 强度，便于拨盘调节时观察 */
+    } else if (s_rt_pick) {
         uint32_t pos = 0u;
-        while (pos < sizeof(line) && line[pos]) pos++;
-        str_append(line, &pos, sizeof(line), "  强度");
-        str_append_u32(line, &pos, sizeof(line), (uint32_t)s_strength);
-        str_append(line, &pos, sizeof(line), "%");
+        line[0] = '\0';
+        str_append(line, &pos, sizeof(line), "LUT格调: ");
+        str_append(line, &pos, sizeof(line), base_name((uint8_t)s_pick_val));
+        str_append(line, &pos, sizeof(line), "  (");
+        str_append_u32(line, &pos, sizeof(line), (uint32_t)s_pick_val);
+        str_append(line, &pos, sizeof(line), "/3)");
     }
 
-    int32_t tw = s_api->gfx_measure_text(S5_UI_STYLE_HUGE, line);
-    int32_t bw = tw + 96;
-    if (bw < 420) bw = 420;
+    /* 布局参考实机设计稿：中间 LUT 名称框（红色细边 + 黄字）。
+     * 左右红色箭头已按用户要求取消，名称框横向铺满整个可用宽度。 */
+    int32_t tw  = s_api->gfx_measure_text(S5_UI_STYLE_HUGE, line);
+    int32_t bw  = tw + 88;
+    if (bw < 380) bw = 380;
     if (bw > vw - 40) bw = vw - 40;
-    int32_t bx = (vw - bw) / 2;
-    int32_t by = 42;   /* 下移，避开取景顶部状态图标 */
-    int32_t bh = 86;   /* 48px 标题更高，条高相应加大 */
+    int32_t bx  = (vw - bw) / 2;
+    int32_t by  = 48;    /* 下移，避开取景顶部状态图标 */
+    int32_t bh  = 76;    /* 压扁：只留一行高度，减少对取景/原厂图标的覆盖 */
 
-    /* 标题条背景：改用直角矩形接口（gfx_rect_rgba8，底层走硬件 vgClear，实机可靠）。
-     * 圆角接口 gfx_fill_rrect 的 QUAD 路径在取景 HUD 叠层上不绘制，故弃用。
-     * 外框红色不透明，内嵌 20% 透明浅灰底，形成约 6px 红框。 */
-    s_api->gfx_rect_rgba8(bx, by, bw, bh, 0xE0, 0x1B, 0x24, 0xFF);
-    s_api->gfx_rect_rgba8(bx + 6, by + 6, bw - 12, bh - 12, 0xC8, 0xC8, 0xC8, 0x33);
-    s_api->gfx_draw_text(bx + (bw - tw) / 2, by + 18, S5_UI_STYLE_HUGE, S5_UI_COL_YELLOW, line);
+    /* 名称框：真正半透明的内底 + 4px 红色边框（四条细边，不走 vgClear）。 */
+    s_api->gfx_fill_rrect(bx, by, bw, bh, 0, 0xC8C8C833u);
+    s_api->gfx_fill_rrect(bx, by, bw, 4, 0, 0xE01B24FFu);
+    s_api->gfx_fill_rrect(bx, by + bh - 4, bw, 4, 0, 0xE01B24FFu);
+    s_api->gfx_fill_rrect(bx, by, 4, bh, 0, 0xE01B24FFu);
+    s_api->gfx_fill_rrect(bx + bw - 4, by, 4, bh, 0, 0xE01B24FFu);
+    s_api->gfx_draw_text(bx + (bw - tw) / 2, by + (bh - 48) / 2, S5_UI_STYLE_HUGE,
+                         S5_UI_COL_YELLOW, line);
 
-    /* 底部说明：40px（放大一倍），分两行居中，避免超宽并避开底部图标 */
-    const char *hint1 = s_rt_arm ? "SET 取消" : "拨盘 强度   DISP 对比";
-    const char *hint2 = s_rt_arm ? "（先半按进入取景）" : "SET 确认   MENU 设置";
-    int32_t h1w = s_api->gfx_measure_text(S5_UI_STYLE_LARGE, hint1);
-    int32_t h2w = s_api->gfx_measure_text(S5_UI_STYLE_LARGE, hint2);
-    s_api->gfx_draw_text((vw - h1w) / 2, vh - 150, S5_UI_STYLE_LARGE, S5_UI_COL_MUTED, hint1);
-    s_api->gfx_draw_text((vw - h2w) / 2, vh - 104, S5_UI_STYLE_LARGE, S5_UI_COL_MUTED, hint2);
+    /* 左右红色箭头已取消（用户要求），但保留屏幕左右边缘的触控命中区，
+     * 仅在悬浮条可见时生效，用于左右切换 LUT。 */
+    {
+        s_rt_arrow_lx = 8;
+        s_rt_arrow_rx = vw - 120;
+        s_rt_arrow_y  = by;
+        s_rt_arrow_w  = 112;
+        s_rt_arrow_h  = bh;
+    }
+    rt_touch_poll();
+
+    /* 强度 / 格调不符提示：名称框正下方居中 */
+    if (!s_rt_arm && !s_rt_pick) {
+        char sl[64];
+        uint32_t sp = 0u;
+        int mism = 0;
+        uint8_t cur_base = 0u;
+        if (s_mode >= 1 && (uint32_t)s_mode <= s_catalog_cnt) {
+            cur_base = s_catalog[s_mode - 1].base;
+            mism = (cur_base != 0u && !base_matches(cur_base)) ? 1 : 0;
+        }
+        if (cur_base == 0u) {
+            /* 该 LUT 尚未登记照片格调：提示按 SET 进入选择 */
+            str_append(sl, &sp, sizeof(sl), "请按SET键选择照片格调");
+        } else if (mism) {
+            /* 当前照片格调与查找表中登记的基准格调不一致：标识禁止 */
+            uint8_t ps = *(const volatile uint8_t *)(uintptr_t)ADDR_PHOTO_STYLE;
+            str_append(sl, &sp, sizeof(sl), "照片格调不符 当前");
+            {
+                const char *cn = style_name(ps);
+                if (cn[0] != '\0') {
+                    str_append(sl, &sp, sizeof(sl), cn);
+                } else {
+                    str_append(sl, &sp, sizeof(sl), "0x");
+                    str_append_hex32(sl, &sp, sizeof(sl), ps);
+                }
+            }
+            str_append(sl, &sp, sizeof(sl), " 需");
+            str_append(sl, &sp, sizeof(sl), base_name(cur_base));
+        } else {
+            str_append_u32(sl, &sp, sizeof(sl), (uint32_t)s_strength);
+            str_append(sl, &sp, sizeof(sl), "%强度");
+        }
+        int32_t sw2 = s_api->gfx_measure_text(S5_UI_STYLE_LARGE, sl);
+        s_api->gfx_draw_text((vw - sw2) / 2, by + bh + 8, S5_UI_STYLE_LARGE,
+                             mism ? S5_UI_COL_WHITE : S5_UI_COL_YELLOW, sl);
+    }
+
+    /* 底部说明：改成单行（原来两行），横向铺开、整体上移，避开底部原生图标 */
+    const char *hint = s_rt_arm
+        ? "SET 取消    （先半按进入取景）"
+        : (s_rt_pick
+            ? "左右 选择格调    SET 确认    返回 取消"
+            : "拨盘 强度    DISP 对比    SET 确认");
+    int32_t hw3 = s_api->gfx_measure_text(S5_UI_STYLE_LARGE, hint);
+    if (hw3 > vw - 24) hw3 = vw - 24;
+    s_api->gfx_draw_text((vw - hw3) / 2, vh - 118, S5_UI_STYLE_LARGE, S5_UI_COL_MUTED, hint);
 }
 
-/* 悬浮条按键：拨盘/左右切换，SET 确认，DISP 对比，MENU 进设置 */
+/* 悬浮条按键：拨盘/左右切换，SET 确认，DISP 对比（SET 与 MENU 为同一物理键，不再并列提示） */
 static int rt_hud_key(void *ctx, uint32_t key) {
     (void)ctx;
     if (!s_rt_visible) return 0;
+    /* 基准格调选择态：左右切换 1..3，SET 确认，MENU 取消 */
+    if (s_rt_pick) {
+        switch (key) {
+        case S5_UI_KEY_LEFT:  s_pick_val = (s_pick_val <= 1) ? 3 : s_pick_val - 1; break;
+        case S5_UI_KEY_RIGHT: s_pick_val = (s_pick_val >= 3) ? 1 : s_pick_val + 1; break;
+        case S5_UI_KEY_SET:
+        case S5_UI_KEY_CENTER:
+            rt_pick_confirm();
+            return 1;
+        case S5_UI_KEY_Q_MENU:
+            s_rt_pick = 0;   /* 返回键=取消：不写表，退回普通悬浮条显示 */
+            break;
+        default:
+            break;
+        }
+        if (s_api) s_api->ui_invalidate();
+        return 1;
+    }
     switch (key) {
     case S5_UI_KEY_DIAL_L:
         ++s_dbg_dial_hud;
@@ -3000,6 +3786,12 @@ static int rt_hud_key(void *ctx, uint32_t key) {
         if (s_rt_arm) {
             s_rt_arm = 0;
             rt_close();
+        } else if (s_mode >= 1 && (uint32_t)s_mode <= s_catalog_cnt &&
+                   s_catalog[s_mode - 1].base == 0u) {
+            /* 确认当前 LUT 时发现没有基准格调记录：弹出格调选择 */
+            s_rt_pick  = 1;
+            s_pick_val = 1;
+            if (s_api) s_api->ui_invalidate();
         } else {
             rt_close();
         }
@@ -3045,12 +3837,28 @@ static void rt_hk_load(const S5CoreApi *api) {
 static void rt_passive_capture(const uint32_t *pkt, uint8_t src) {
     if (!pkt) return;
     ++s_pkt_calls;
+    uint32_t prev_play = s_pkt_prev[1] & 0x00000020u; /* pkt[1] bit5 = PLAY(回放) */
     for (uint32_t w = 0u; w < RT_PKT_WORDS; ++w) {
         uint32_t cur  = pkt[w];
         uint32_t edge = cur & ~s_pkt_prev[w];
         s_pkt_prev[w] = cur;
         s_pkt_seen[w] |= cur;
         s_pkt_edge[w] |= edge;
+    }
+    /* 回放键按下（上升沿）：进入回放→还原原厂取景槽位；退出回放→按开关重新套上。
+     * 只在按下瞬间翻转一次，长按重复包不会重复触发。 */
+    if ((s_pkt_prev[1] & 0x00000020u) != prev_play && (s_pkt_prev[1] & 0x00000020u)) {
+        if (s_lv_applied) {
+            /* 进入回放：还原取景槽位并收起悬浮条（Fn2 在回放期间不生效） */
+            s_in_pb = 1;
+            restore_lv_slot();
+            if (s_rt_visible) rt_close();
+        } else {
+            /* 退出回放：按开关状态重新套上 */
+            s_in_pb = 0;
+            if (s_enabled && s_beef_ready)
+                sync_liveview_isp();
+        }
     }
     /* 后拨盘逐次序列：每次带方向位的调用都记录值(1/2)与悬浮条状态，用于判断逐格/方向 */
     if (((pkt[0] | pkt[1] | pkt[3]) & 0x0C000000u) != 0u) {
@@ -3098,6 +3906,9 @@ static void rt_passive_capture(const uint32_t *pkt, uint8_t src) {
 
 /* 原始按键包处理：学习模式捕获 Fn2；已绑定则上升沿切换悬浮条 */
 static int rt_hk_process(const uint32_t *pkt) {
+    /* 回放期间：Fn2/拨盘全部让路，不切换 LUT、不弹悬浮条 */
+    if (s_in_pb)
+        return 0;
     /* LUT 直出关闭：完全让路，Fn2 及拨盘均交还原生绑定（不提示、不消费） */
     if (!s_enabled || s_mode == MODE_OFF) {
         if (s_rt_visible) rt_close();
@@ -3114,6 +3925,19 @@ static int rt_hk_process(const uint32_t *pkt) {
         uint32_t d5   = pkt[5] & 0x0000000Fu;
         uint32_t rise = d5 & ~s_dial5_prev;
         s_dial5_prev = d5;
+        if (s_rt_visible && s_rt_pick && rise != 0u) {
+            /* 基准格调选择态：拨盘左右切换 1..3 */
+            if (rise & 0x08u) {
+                s_pick_val = (s_pick_val >= 3) ? 1 : s_pick_val + 1;
+                if (s_api) s_api->ui_invalidate();
+                return 1;
+            }
+            if (rise & 0x04u) {
+                s_pick_val = (s_pick_val <= 1) ? 3 : s_pick_val - 1;
+                if (s_api) s_api->ui_invalidate();
+                return 1;
+            }
+        }
         if (s_rt_visible && rise != 0u) {
             if (rise & 0x08u) { ++s_dbg_dial_phys; rt_step(1);  return 1; }
             if (rise & 0x04u) { ++s_dbg_dial_phys; rt_step(-1); return 1; }
@@ -3264,41 +4088,6 @@ static void set_fn2_en(void *ctx, int32_t v) {
     if (!s_fn2_en && s_rt_visible) rt_close();
 }
 
-/* 菜单动作：进入热键学习（退出面板后按一次 Fn2） */
-static void on_rt_bind(void *ctx) {
-    (void)ctx;
-    s_rt_arm = 1;
-    s_dbg_lrn_n = 0u;
-    ++s_dbg_bind;
-    s_cand_w = 0u;
-    s_cand_m = 0u;
-    s_cand_cnt = 0u;
-    s_cand_held = 0u;
-    for (uint32_t i = 0u; i < RT_PKT_WORDS; ++i) s_arm_prev[i] = 0u;
-    if (s_api) {
-        s_api->ui_close(0);   /* 先关面板，让物理按键恢复分发 */
-        rt_open();            /* 悬浮条显示“连按两次 Fn2”提示 */
-        s_api->ui_toast("先半按进入取景，再连按两次 Fn2", 3000u);
-    }
-}
-
-/* 菜单动作：清除已绑定的 Fn2 热键（误绑时一键复位） */
-static void on_rt_clear(void *ctx) {
-    (void)ctx;
-    s_hk_word = -1;
-    s_hk_mask = 0u;
-    s_hk_prev = 0u;
-    s_dial_prev = 0u;
-    s_dial5_prev = 0u;
-    s_dbg_dial_phys = 0u;
-    s_dbg_dial_hud = 0u;
-    s_rt_arm  = 0;
-    s_cand_m  = 0u;
-    s_cand_cnt = 0u;
-    rt_hk_save();
-    if (s_api) s_api->ui_toast("已清除 Fn2 绑定", 1500u);
-}
-
 /* 菜单动作：清空被动按键捕获并退出面板，便于只按 Fn2 做干净实验 */
 static void on_rt_diag_reset(void *ctx) {
     (void)ctx;
@@ -3339,6 +4128,22 @@ int s5_plugin_init(const S5CoreApi *api) {
     /* Discover all physically present SD *.S5L files (up to 256, zero missing slots!) */
     scan_sd_luts();
     s_mode = (s_catalog_cnt > 0u) ? 1 : MODE_OFF;
+
+    /* 打开本插件 KV，并恢复“上次使用的 LUT 槽位”（缺失或越界则回落 1） */
+    s_kv = api->kv_open_self();
+    rt_hk_load(api);
+    if (s_catalog_cnt > 0u && s_kv != S5_KV_INVALID_HANDLE) {
+        int32_t saved = 1;
+        if (api->kv_get_i32(s_kv, "lut_mode", &saved) == S5_KV_OK &&
+            saved >= 1 && saved <= (int32_t)s_catalog_cnt)
+            s_mode = saved;
+    }
+    /* 恢复总开关：用户上次关闭时，开机取景/照片都保持关闭，不自动套 LUT */
+    if (s_kv != S5_KV_INVALID_HANDLE) {
+        int32_t en = 1;
+        if (api->kv_get_i32(s_kv, "enabled", &en) == S5_KV_OK)
+            s_enabled = en ? 1 : 0;
+    }
     apply_current_mode();
 
     /* Attach Live View style gate BL ONLY at 0x066AE7C4 (never global inline 0x066A07F4!) */
@@ -3358,28 +4163,46 @@ int s5_plugin_init(const S5CoreApi *api) {
         return -3;
     s_page_l1 = l1;
 
-    /* 读取已学习的热键（KV 持久化在 SD，缺失则保持未绑定） */
-    s_kv = api->kv_open_self();
-    rt_hk_load(api);
+    /* 已在上方打开 KV 并恢复热键，这里不再重复 */
 
-    /* ---- 实时LUT悬浮条：菜单入口 / Fn2 热键学习 / 热键状态 / 清除（置于页首便于操作） ---- */
+    /* ---- 实时LUT悬浮条：菜单入口 / 热键状态 / 诊断（置于页首便于操作） ---- */
     static const S5UiItemSpec it_rt = {
         .plugin_fourcc = FOURCC_LUT17, .item_id = 12u, .kind = S5_UI_ACTION,
         .flags = 0u,
         .label = "实时LUT悬浮条",
         .on_action = on_rt_open,
     };
-    static const S5UiItemSpec it_bind = {
-        .plugin_fourcc = FOURCC_LUT17, .item_id = 13u, .kind = S5_UI_ACTION,
-        .flags = S5_UI_FLAG_HIGHLIGHT_ON,
-        .label = "绑定Fn2按键",
-        .on_action = on_rt_bind,
+    static const S5UiItemSpec it_prebake = {
+        .plugin_fourcc = FOURCC_LUT17, .item_id = 18u, .kind = S5_UI_TOGGLE,
+        .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
+        .label = "预烘估算帧",
+        .ctx = &s_est_prebake, .get_val = get_i32, .set_val = set_est_prebake,
     };
-    static const S5UiItemSpec it_clr = {
-        .plugin_fourcc = FOURCC_LUT17, .item_id = 15u, .kind = S5_UI_ACTION,
-        .flags = 0u,
-        .label = "热键记录重置",
-        .on_action = on_rt_clear,
+    static const S5UiItemSpec it_hl = {
+        .plugin_fourcc = FOURCC_LUT17, .item_id = 19u, .kind = S5_UI_TOGGLE,
+        .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
+        .label = "高光中性保护",
+        .ctx = &s_hl_neutral, .get_val = get_i32, .set_val = set_hl_neutral,
+    };
+    static const S5UiItemSpec it_hlthr = {
+        .plugin_fourcc = FOURCC_LUT17, .item_id = 20u, .kind = S5_UI_INT,
+        .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
+        .label = "高光阈值",
+        .int_min = 128, .int_max = 250, .int_step = 10, .int_fast_step = 30,
+        .ctx = &s_hl_thr, .get_val = get_i32, .set_val = set_hl_thr,
+    };
+    static const S5UiItemSpec it_sh = {
+        .plugin_fourcc = FOURCC_LUT17, .item_id = 21u, .kind = S5_UI_TOGGLE,
+        .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
+        .label = "暗部中性保护",
+        .ctx = &s_sh_neutral, .get_val = get_i32, .set_val = set_sh_neutral,
+    };
+    static const S5UiItemSpec it_shthr = {
+        .plugin_fourcc = FOURCC_LUT17, .item_id = 22u, .kind = S5_UI_INT,
+        .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
+        .label = "暗部阈值",
+        .int_min = 0, .int_max = 220, .int_step = 10, .int_fast_step = 40,
+        .ctx = &s_sh_thr, .get_val = get_i32, .set_val = set_sh_thr,
     };
     static const S5UiItemSpec it_diag = {
         .plugin_fourcc = FOURCC_LUT17, .item_id = 16u, .kind = S5_UI_ACTION,
@@ -3405,9 +4228,10 @@ int s5_plugin_init(const S5CoreApi *api) {
         .plugin_fourcc = FOURCC_LUT17, .item_id = 2u, .kind = S5_UI_INT,
         .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
         .label = "LUT槽位",
-        .int_min = 0, .int_max = 0, .int_step = 1, .int_fast_step = 1,
+        .int_min = 1, .int_max = 0, .int_step = 1, .int_fast_step = 1,
         .ctx = &s_mode, .get_val = get_i32, .set_val = set_mode, .format_val = format_mode,
     };
+    it_mode.int_min = (s_catalog_cnt > 0u) ? 1 : 0; /* 有 LUT 时不再提供“关闭/直通”档 */
     it_mode.int_max = (int16_t)s_catalog_cnt;
     it_mode.int_fast_step = (s_catalog_cnt >= 20u) ? 10 : 1;
     static const S5UiItemSpec it_str = {
@@ -3429,12 +4253,6 @@ int s5_plugin_init(const S5CoreApi *api) {
         .label = "生效格调",
         .enum_labels = STYLE_LABELS, .enum_count = 2u,
         .ctx = &s_all_styles, .get_val = get_i32, .set_val = set_all_styles,
-    };
-    static const S5UiItemSpec it_lv = {
-        .plugin_fourcc = FOURCC_LUT17, .item_id = 6u, .kind = S5_UI_TOGGLE,
-        .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-        .label = "取景ISP同步",
-        .ctx = &s_lv_sync, .get_val = get_i32, .set_val = set_lv_sync,
     };
     static const S5UiItemSpec it_stamp = {
         .plugin_fourcc = FOURCC_LUT17, .item_id = 10u, .kind = S5_UI_INT,
@@ -3466,7 +4284,7 @@ int s5_plugin_init(const S5CoreApi *api) {
     };
     static const S5UiItemSpec it_smp = {
         .plugin_fourcc = FOURCC_LUT17, .item_id = 9u, .kind = S5_UI_TOGGLE,
-        .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
+        .flags = S5_UI_FLAG_HIGHLIGHT_ON,
         .label = "多核SMP加速",
         .ctx = &s_smp_en, .get_val = get_i32, .set_val = set_smp_en,
     };
@@ -3476,17 +4294,19 @@ int s5_plugin_init(const S5CoreApi *api) {
     if (api->ui_register_item(l1, &it_str)   < 0) return -12;
     if (api->ui_register_item(l1, &it_dith)  < 0) return -13;
     if (api->ui_register_item(l1, &it_sty)   < 0) return -14;
-    if (api->ui_register_item(l1, &it_lv)    < 0) return -15;
     if (api->ui_register_item(l1, &it_stamp) < 0) return -19;
     if (api->ui_register_item(l1, &it_stsz)  < 0) return -20;
     if (api->ui_register_item(l1, &it_stat)  < 0) return -16;
     if (api->ui_register_item(l1, &it_smp)   < 0) return -18;
 
-    /* 增强功能项（Fn2总开关/绑定/悬浮条/热键重置/诊断）：注册失败仅禁用悬浮条，不影响 LUT 主体 */
+    /* 增强功能项（Fn2总开关/悬浮条/诊断）：注册失败仅禁用悬浮条，不影响 LUT 主体 */
     (void)api->ui_register_item(l1, &it_fn2en);
-    (void)api->ui_register_item(l1, &it_bind);
+    (void)api->ui_register_item(l1, &it_prebake);
+    (void)api->ui_register_item(l1, &it_hl);
+    (void)api->ui_register_item(l1, &it_hlthr);
+    (void)api->ui_register_item(l1, &it_sh);
+    (void)api->ui_register_item(l1, &it_shthr);
     (void)api->ui_register_item(l1, &it_rt);
-    (void)api->ui_register_item(l1, &it_clr);
     (void)api->ui_register_item(l1, &it_diag);
     /* 导出日志置于页面最下方 */
     (void)api->ui_register_item(l1, &it_log);

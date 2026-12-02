@@ -387,6 +387,223 @@ def verify_83_path(p: Path) -> None:
         )
 
 
+# ============================================================================
+# 一键登记模式（--register）：Folder 源文件 -> 编号 S5L，自动去重、维护
+# BASE.TXT（基准照片格调）与「s5L名称对照.TXT」对照文档（同时充当登记表）。
+# ============================================================================
+REG_DOC_NAME = "s5L名称对照.TXT"
+BASE_TXT_NAME = "BASE.TXT"
+MANIFEST_NAME = "S5L.TXT"
+STYLE_NAMES = {1: "标准", 2: "VLOG", 3: "新经典"}
+
+
+def s5l_title(path: Path) -> str | None:
+    """读取 S5L 头里的标题（magic 不匹配返回 None）。"""
+    try:
+        with path.open("rb") as f:
+            hdr = f.read(40)
+    except OSError:
+        return None
+    if len(hdr) < 40:
+        return None
+    magic, _ver, _flags, _crc, title_b = struct.unpack_from("<4I24s", hdr, 0)
+    if magic != S5L_MAGIC:
+        return None
+    return title_b.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+
+
+def list_sources(folder: Path) -> list[Path]:
+    return sorted(
+        p for p in folder.iterdir()
+        if p.is_file() and p.suffix.lower() in (".cube", ".vlt")
+    )
+
+
+def parse_registry(doc: Path) -> dict[str, str]:
+    """解析对照表：源文件名(小写) -> S5L 文件名。"""
+    reg: dict[str, str] = {}
+    if not doc.exists():
+        return reg
+    for line in doc.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) < 2:
+            continue
+        s5l, src = parts[0].strip(), parts[1].strip()
+        if s5l and src:
+            # 以“文件名主干”为键：繁花白天.cube 与 繁花白天.vlt 视为同一个 LUT
+            reg[Path(src).stem.strip().lower()] = s5l
+    return reg
+
+
+def bootstrap_registry(folder: Path, out_dir: Path) -> dict[str, str]:
+    """对照表缺失时，用已有 S5L 的标题反查 Folder 里的源文件。"""
+    stems = {p.stem.strip().lower() for p in list_sources(folder)}
+    reg: dict[str, str] = {}
+    # 倒序遍历：编号小的先登记、编号大的重复文件不覆盖（保留原始编号）
+    for p in sorted(out_dir.glob("*.S5L"), reverse=True):
+        title = s5l_title(p)
+        if not title:
+            continue
+        key = title.strip().lower()
+        if key in stems:
+            reg[key] = p.name
+    return reg
+
+
+def read_base_styles(base_path: Path) -> dict[str, int]:
+    styles: dict[str, int] = {}
+    if not base_path.exists():
+        return styles
+    for line in base_path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        name = key.split(":", 1)[-1].strip().upper()
+        try:
+            styles[name] = int(val.strip())
+        except ValueError:
+            continue
+    return styles
+
+
+def write_registry_doc(doc: Path, folder: Path, out_dir: Path, reg: dict[str, str]) -> None:
+    """写出对照文档（按 S5L 编号排序），并附基准格调列。"""
+    styles = read_base_styles(out_dir / BASE_TXT_NAME)
+    lines = [
+        "# Luminol LUT 对照表（S5L <-> Folder 源文件），由一键转换脚本自动维护\n",
+        "# 请勿手工删改；新增 LUT 请放进 Folder 后重新运行脚本\n",
+        "# S5L编号\t源文件\t基准格调\n",
+    ]
+    sources = list_sources(folder)
+    for stem_l, s5l in sorted(reg.items(), key=lambda kv: kv[1]):
+        # 还原源文件原始名称（同一主干的 .cube 优先于 .vlt）
+        cands = sorted(p for p in sources if p.stem.strip().lower() == stem_l)
+        real = (cands[0].name if cands else stem_l)
+        st = styles.get(s5l.upper(), 0)
+        lines.append(f"{s5l}\t{real}\t{STYLE_NAMES.get(st, '未设置')}\n")
+    doc.write_text("".join(lines), encoding="utf-8")
+
+
+def _exists_ci(out_dir: Path, name: str) -> bool:
+    """大小写不敏感地判断 S5L 文件是否存在（BASE.TXT 里可能是大写）。"""
+    return out_dir.joinpath(name).exists() or out_dir.joinpath(name.upper()).exists()
+
+
+def prune_base(base_path: Path, out_dir: Path) -> int:
+    """清理 BASE.TXT 中指向已删除 S5L 的 A: 行，返回删除条数。"""
+    if not base_path.exists():
+        return 0
+    kept: list[str] = []
+    removed = 0
+    for line in base_path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+        s = line.strip()
+        if s.upper().startswith("A:") and "=" in s:
+            name = s[2:].split("=", 1)[0].strip()
+            if name and not _exists_ci(out_dir, name):
+                removed += 1
+                continue
+        kept.append(line)
+    if removed:
+        base_path.write_text(("\n".join(kept) + "\n") if kept else "", encoding="utf-8")
+    return removed
+
+
+def write_manifest(out_dir: Path) -> None:
+    """重建 S5L.TXT：以磁盘上实际存在的编号 S5L 为准（含未登记的孤儿文件）。"""
+    names = sorted(p.name for p in out_dir.glob("*.S5L") if p.stem.isdigit())
+    out_dir.joinpath(MANIFEST_NAME).write_text(
+        "# Lumix DC-S5 LUT Manifest (FAT32 8.3)\n" + "".join(f"{n}\n" for n in names),
+        encoding="ascii", errors="replace",
+    )
+
+
+def next_s5l_index(out_dir: Path) -> int:
+    mx = 0
+    for p in out_dir.glob("*.S5L"):
+        if p.stem.isdigit():
+            mx = max(mx, int(p.stem))
+    return mx + 1
+
+
+def register_stage(folder: Path, out_dir: Path, stage: str) -> int:
+    doc = out_dir / REG_DOC_NAME
+    reg = parse_registry(doc)
+    boot = False
+    if not reg:
+        reg = bootstrap_registry(folder, out_dir)
+        boot = True
+    # 清理已不存在的 S5L 记录
+    reg = {k: v for k, v in reg.items() if (out_dir / v).exists()}
+    sources = list_sources(folder)
+    pending_by_stem: dict[str, Path] = {}
+    for p in sources:
+        key = p.stem.strip().lower()
+        if key not in reg and key not in pending_by_stem:
+            pending_by_stem[key] = p
+    pending = list(pending_by_stem.values())
+
+    if stage == "scan":
+        print(f"[扫描] Folder 源文件 {len(sources)} 个，已登记 {len(reg)} 个，待转换 {len(pending)} 个")
+        # 同名不同格式（.cube/.vlt）：按文件名主干去重，只取第一个转换
+        groups: dict[str, list[str]] = {}
+        for p in sources:
+            groups.setdefault(p.stem.strip().lower(), []).append(p.name)
+        dups = {k: v for k, v in groups.items() if len(v) > 1}
+        print(f"[扫描] 同名不同格式文件 {len(dups)} 组（每组只转换一次，取列表第一个）")
+        for names in sorted(dups.values()):
+            print("  " + " / ".join(names))
+        if boot:
+            print("[扫描] 未找到对照表，已根据现有 S5L 标题自动重建登记表")
+        for p in pending[:20]:
+            print(f"  待转换: {p.name}")
+        if len(pending) > 20:
+            print(f"  ... 其余 {len(pending) - 20} 个")
+        return 0
+
+    if stage == "convert":
+        if not pending:
+            print("[转换] 没有新增 LUT，无需转换")
+        idx = next_s5l_index(out_dir)
+        ok = fail = 0
+        for src in pending:
+            try:
+                lut_n, triplets, parsed_title = load_cube_or_vlt(src)
+                rgb_fn = make_rgb_sampler(lut_n, triplets)
+                title = (src.stem or parsed_title).encode("utf-8")[:23].decode("utf-8", "ignore")
+                fname = f"{idx:03d}.S5L"
+                (out_dir / fname).write_bytes(bake_s5l_bytes(rgb_fn, title, grid_size=33))
+                reg[src.stem.strip().lower()] = fname
+                print(f"[转换] {src.name} ({lut_n}^3) -> {fname} ({title})")
+                idx += 1
+                ok += 1
+            except Exception as exc:  # 单个文件失败不影响其余转换
+                print(f"[失败] {src.name}: {exc}")
+                fail += 1
+        write_registry_doc(doc, folder, out_dir, reg)
+        write_manifest(out_dir)
+        pruned = prune_base(out_dir / BASE_TXT_NAME, out_dir)
+        print(f"[转换] 成功 {ok} 个，失败 {fail} 个；共登记 {len(reg)} 个；清理失效 BASE 行 {pruned} 条")
+        return 1 if fail else 0
+
+    if stage == "doc":
+        write_registry_doc(doc, folder, out_dir, reg)
+        write_manifest(out_dir)
+        pruned = prune_base(out_dir / BASE_TXT_NAME, out_dir)
+        bad = 0
+        for s5l in sorted(set(reg.values())):
+            p = out_dir / s5l
+            if s5l_title(p) is None:
+                print(f"[校验失败] {s5l} 头部损坏或不是 S5L1 文件")
+                bad += 1
+        print(f"[文档] 已生成 {doc.name}（{len(reg)} 条）；清理失效 BASE 行 {pruned} 条；校验异常 {bad} 个")
+        return 1 if bad else 0
+
+    print(f"[错误] 未知阶段: {stage}")
+    return 2
+
+
 def inspect_s5l(path: Path) -> None:
     raw = path.read_bytes()
     if len(raw) not in (S5L_TOTAL_SIZE, S5L33_TOTAL_SIZE):
@@ -424,11 +641,19 @@ def main() -> None:
     ap.add_argument("--batch", type=Path, help="Batch-convert all .cube/.vlt files in a folder -> 001..256.S5L + S5L.TXT")
     ap.add_argument("--out-dir", type=Path, help="Output directory for --batch (e.g. D:\\LUT)")
     ap.add_argument("--info", type=Path, help="Inspect & verify an existing .S5L file")
+    ap.add_argument("--register", type=Path, help="登记模式：Folder 源目录（配合 --stage 分阶段执行）")
+    ap.add_argument("--stage", choices=("scan", "convert", "doc"), default="scan",
+                    help="登记阶段：scan=扫描去重, convert=转换并更新 BASE.TXT, doc=生成对照文档并校验")
     args = ap.parse_args()
 
     if args.info:
         inspect_s5l(args.info)
         return
+
+    if args.register:
+        if not args.out_dir:
+            ap.error("--register requires --out-dir <dir>")
+        raise SystemExit(register_stage(args.register, args.out_dir, args.stage))
 
     if args.batch:
         if not args.out_dir:
